@@ -1,48 +1,65 @@
 # Hearth AI
 
-Hearth AI is a home-care monitoring demo. It streams simulated vital signs, uses a TabNet model to classify patient status, and shows the results on a live dashboard.
+**Who needs attention first?** When you are looking after many people at home, a stream of raw vital signs does not answer that. Hearth AI is a home-care monitoring demo that turns simulated readings into patient statuses, risk scores, and alerts on a live dashboard.
 
-## How it works
+> Hearth AI is a demo that runs on synthetic data. It is not a medical device and should not be used for clinical decisions.
 
-### Start with the dashboard
+## Watch the demo
 
-The overview shows how many patients are healthy, unhealthy, or critical. A snapshot of vital signs across all patients helps you get your bearings before opening an individual record.
+[![Watch the Hearth AI demo: the live dashboard with patient counts, vital signs, risk leaderboard, and alerts](./docs/images%20%26%20video/hearth-demo-poster.jpg)](./docs/images%20%26%20video/HearthAI%20DEMO.mp4)
 
-![Hearth AI overview showing patient status counts and a snapshot of simulated vital signs](./docs/images/hearth-dashboard-overview.jpg)
+**[▶ Watch the full walkthrough](./docs/images%20%26%20video/HearthAI%20DEMO.mp4)** (under a minute, 1080p). It goes from starting the launcher in a terminal, through the landing page and sign-in, to the patient views, live monitor, alerts, and system controls. If GitHub does not play it in the browser, download the file from that page.
 
-### Check risk scores and alerts
+## From a reading to a decision
 
-The Risk Leaderboard ranks patients by their rolling risk scores. The Live Alerts panel flags sustained critical status and high predicted risk, so you can see which patients to check first.
+### 1. Readings arrive
 
-![Hearth AI risk leaderboard and live alerts for simulated patients](./docs/images/hearth-live-alerts.jpg)
+A simulator plays the part of home sensors, sending heart rate, blood pressure, temperature, SpO2, and activity over TCP every couple of seconds. A TabNet model classifies each patient as **Healthy**, **Unhealthy**, or **Critical**. A Critical result with low confidence is downgraded to Unhealthy.
 
-### Open a patient’s details
+### 2. See everyone at once
 
-Select a patient to see how their heart rate and oxygen levels have changed over time. The detail view also shows their status history, risk score, and which measurements the model gave the most attention.
+The overview counts how many patients fall into each status and averages their vital signs, so you get your bearings before opening a single record.
 
-![Hearth AI patient detail view showing vital sign trends, a risk score, and a status timeline](./docs/images/hearth-patient-detail.jpg)
+![Hearth AI overview showing patient status counts and a snapshot of simulated vital signs](./docs/images%20%26%20video/hearth-dashboard-overview.jpg)
 
-## Features
+### 3. Decide who comes first
 
-- **Simulated vitals:** heart rate, blood pressure, temperature, SpO2, and activity streamed over TCP.
-- **Patient assessment:** Healthy / Unhealthy / Critical classification, rolling risk scores, and model attention views.
-- **Live dashboard:** patient charts, debounced Critical alerts, risk alerts, and per-patient details.
-- **Accounts and administration:** guardian accounts with assigned-patient access, and patient assignment.
+After seven readings, each patient gets a rolling risk score. The **Risk Leaderboard** ranks the highest scores, and **Live Alerts** raises two kinds of warning:
 
-## Quick start
+- **Critical:** the patient has been Critical for three readings in a row, so a single spike does not raise an alert.
+- **Predictive:** the model rates the patient as high risk of becoming Critical in upcoming readings.
 
-**Requirements:** Python 3.11+ and pip. Run commands from the repository root.
+![Hearth AI risk leaderboard and live alerts for simulated patients](./docs/images%20%26%20video/hearth-live-alerts.jpg)
 
-### macOS / Linux
+### 4. Understand why
+
+Open a patient to see their current status and confidence, how heart rate and oxygen levels have moved, their status history, and which measurements the model paid the most attention to.
+
+![Hearth AI patient detail view showing vital sign trends, a risk score, and a status timeline](./docs/images%20%26%20video/hearth-patient-detail.jpg)
+
+### 5. Keep watching, and share with the right people
+
+The **Patients** tab lists everyone with their latest readings, **Live Monitor** charts how statuses change over the session, and **Alerts** collects what has been raised. From **System**, an admin assigns patients to guardians, who then see only the people assigned to them.
+
+## Try it yourself
+
+**Requirements:** Python 3.11+, pip, and an internet connection for dashboard charts and fonts.
 
 ```bash
-python -m venv .venv
+git clone https://github.com/itzadx-sudo/Hearth-AI.git
+cd Hearth-AI
+```
+
+**macOS / Linux**
+
+```bash
+python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 python main.py
 ```
 
-### Windows PowerShell
+**Windows PowerShell**
 
 ```powershell
 python -m venv .venv
@@ -51,26 +68,25 @@ pip install -r requirements.txt
 python main.py
 ```
 
-The launcher asks for the patient count (default **50**), tick interval (**2 seconds**), and dashboard port (**8050**). Press Enter to accept each default.
+The launcher asks for the patient count (default **50**), tick interval (**2 seconds**), and dashboard port (**8050**). Press Enter to accept each default. It then starts the AI server, simulator, and dashboard, and opens the landing page.
 
-A model checkpoint is bundled. If the runtime checkpoint is missing, the launcher offers to generate data and train a model; see [Training](docs/training.md).
-
-The launcher starts the AI server, simulator, and dashboard, then opens the landing page:
-
-- Landing page: [http://localhost:8050/landing](http://localhost:8050/landing)
-- Dashboard: [http://localhost:8050/](http://localhost:8050/)
+| Page | Address |
+| --- | --- |
+| Landing page | [http://localhost:8050/landing](http://localhost:8050/landing) |
+| Dashboard | [http://localhost:8050/](http://localhost:8050/) |
 
 Use your chosen port if you changed it. Press **Ctrl+C** in the launcher terminal to stop.
 
-Dashboard charts and fonts load from external services and need internet access.
+A model checkpoint is bundled. If the runtime checkpoint is missing, the launcher offers to generate data and train a model; see [Training](docs/training.md).
 
-## Dashboard access
+### Signing in
 
-- **Admin Mode:** use the dashboard button for the demo account (`admin` / `adminpassword`). The server creates the demo account at startup if needed. Admins can assign patients.
-- **Guardian:** sign up, then ask an admin to assign patient IDs to your account.
-- Display names can be edited in the dashboard.
+- **Admin:** use the **Admin Mode** button for the demo account (`admin` / `adminpassword`). The server creates it at startup if needed.
+- **Guardian:** sign up, then ask an admin to assign patient IDs to your account. Display names can be edited in the dashboard.
 
-## Architecture
+The demo password is public and the dashboard listens on all network interfaces, so run it only on a network you trust.
+
+## Under the hood
 
 ```text
 Simulator → TCP server → TabNet → SQLite → Flask dashboard
@@ -80,16 +96,12 @@ Simulator → TCP server → TabNet → SQLite → Flask dashboard
 | --- | --- |
 | `main.py` | Starts the server, simulator, and dashboard |
 | `model/` | Model layers, training, and risk inference |
-| `server/`, `iot/` | Sensor transport, inference server, and simulation |
+| `server/`, `iot/` | Sensor transport, inference server, alerts, and simulation |
 | `data/` | Synthetic data generation and storage |
 | `ui/`, `auth/` | Dashboard, accounts, and patient assignments |
 | `config.py`, `constants.py`, `paths.py` | Defaults, feature definitions, and runtime paths |
 
-See [Architecture](docs/architecture.md) for the source map, process layout, and TCP format.
-
-## Demo data
-
-Training and live demo data are synthetic.
+If the model cannot load, the live server falls back to rule-based status scoring in the style of NEWS2, and risk estimates are unavailable.
 
 ## Further documentation
 
