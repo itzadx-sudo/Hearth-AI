@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, field_validator
 from data import logger as data_logger
 from server import alert_engine
 from model.engine import get_engine, CHECKPOINT_PATH
-from model.predictor import engineer_features_from_window
+from model.predictor import engineer_features_from_window, get_predictor, RISK_CHECKPOINT_PATH
 from config import (
     CTX_HIGH_HR_WARN, CTX_HIGH_HR_DANGER, CTX_LOW_SPO2_WARN, CTX_LOW_SPO2_DANGER,
     CTX_FEVER_WARN, CTX_FEVER_DANGER, CTX_DANGER_WARN, CTX_DANGER_DANGER,
@@ -125,6 +125,12 @@ async def get_system_health() -> dict:
     patients     = await asyncio.to_thread(data_logger.get_all_patient_ids_in_db2)
     dates        = await asyncio.to_thread(data_logger.get_dates_available)
     model_status = "loaded" if os.path.exists(CHECKPOINT_PATH) else "missing"
+    if os.path.exists(RISK_CHECKPOINT_PATH):
+        predictor_status = "loaded"
+    elif model_status == "loaded":
+        predictor_status = "fallback"
+    else:
+        predictor_status = "missing"
     db_size_mb   = round(
         sum(os.path.getsize(p) for p in (data_logger.SENSOR_DB_PATH, data_logger.RESULTS_DB_PATH)
             if os.path.exists(p)) / (1024 * 1024), 2,
@@ -133,19 +139,19 @@ async def get_system_health() -> dict:
         "total_patients":   len(patients),
         "days_processed":   len(dates),
         "model_status":     model_status,
-        "predictor_status": model_status,
+        "predictor_status": predictor_status,
         "db_size_mb":       db_size_mb,
     }
 
 
 async def trigger_prediction(patient_id) -> dict:
-    engine = get_engine()
-    if not engine.is_ready:
+    predictor = get_predictor()
+    if not predictor.is_ready:
         return {"error": "Prediction model not loaded."}
-    
+
     def _predict():
         window = data_logger.get_rolling_window(patient_id, 7) or []
-        return engine.predict_risk(str(patient_id), window)
+        return predictor.run_prediction_with_rows(patient_id, window)
 
     return await asyncio.to_thread(_predict)
 
@@ -184,8 +190,7 @@ async def get_sudden_changes(sim_date=None) -> list:
     return await asyncio.to_thread(data_logger.get_sudden_changes, sim_date)
 
 
-async def get_patient_context_metrics(patient_id) -> Optional[dict]:
-    rows = await asyncio.to_thread(data_logger.get_rolling_window, patient_id, 7)
+def compute_context_metrics_from_window(rows: list) -> Optional[dict]:
     if not rows or len(rows) < 3:
         return None
 
@@ -231,6 +236,11 @@ async def get_patient_context_metrics(patient_id) -> Optional[dict]:
         result[f"{vital}_slope"] = {"value": round(feats.get(f"{vital}_slope", 0), 4)}
 
     return result
+
+
+async def get_patient_context_metrics(patient_id) -> Optional[dict]:
+    rows = await asyncio.to_thread(data_logger.get_rolling_window, patient_id, 7)
+    return compute_context_metrics_from_window(rows)
 
 
 # patient lookup

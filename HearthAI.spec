@@ -3,18 +3,22 @@ from pathlib import Path
 
 ROOT = Path(SPECPATH)
 
+_datas = [
+    (str(ROOT / 'hearth_landing.html'), '.'),
+    (str(ROOT / 'hearth_dashboard.html'), '.'),
+    (str(ROOT / 'server' / 'ai_server.py'), 'server'),
+    (str(ROOT / 'iot' / 'simulator.py'), 'iot'),
+    (str(ROOT / 'hearth_tabnet.pth'), '.'),
+    (str(ROOT / 'static'), 'static'),
+]
+if (ROOT / 'hearth_risk_tabnet.pth').exists():
+    _datas.append((str(ROOT / 'hearth_risk_tabnet.pth'), '.'))
+
 a = Analysis(
     [str(ROOT / 'main.py')],
     pathex=[str(ROOT)],
     binaries=[],
-    datas=[
-        (str(ROOT / 'hearth_landing.html'), '.'),
-        (str(ROOT / 'hearth_dashboard.html'), '.'),
-        (str(ROOT / 'server' / 'ai_server.py'), 'server'),
-        (str(ROOT / 'iot' / 'simulator.py'), 'iot'),
-        (str(ROOT / 'hearth_tabnet.pth'), '.'),
-        (str(ROOT / 'static'), 'static'),
-    ],
+    datas=_datas,
     hiddenimports=[
         'flask', 'torch', 'pandas', 'numpy', 'sklearn', 'sqlite3', 'pydantic',
         'ui.gui', 'model.engine', 'model.layers', 'model.predictor',

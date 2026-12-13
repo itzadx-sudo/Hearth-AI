@@ -15,7 +15,7 @@ from constants import news2_score
 from config import (EXERTION_BIAS_HR, EXERTION_BIAS_SBP, RING_BUFFER_SIZE,
                     DEFAULT_EPOCHS, DEFAULT_BATCH_SIZE, DEFAULT_LR,
                     DEFAULT_WEIGHT_DECAY, RISK_LABEL_THRESHOLD,
-                    LOW_CONFIDENCE_THRESHOLD)
+                    LOW_CONFIDENCE_THRESHOLD, LOOKAHEAD_DAYS)
 from constants import (VITALS, N_VITALS, N_FEATURES, VITAL_BOUNDS,
                        LABEL_TO_IDX, IDX_TO_LABEL, NUM_CLASSES, CLINICAL_MEDIANS)
 from .layers import (FocalLoss, GhostBatchNorm, GLUBlock,
@@ -297,6 +297,9 @@ class TabNetEngine:
     def _save(self, config: dict = None):
         if self.model is None:
             return
+        parent_dir = os.path.dirname(self.checkpoint_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
         checkpoint = {
             "model_state_dict": self.model.state_dict(),
             "input_dim": N_FEATURES, "output_dim": NUM_CLASSES,
@@ -459,10 +462,9 @@ class TabNetEngine:
         X_raw = torch.tensor(X_np, dtype=torch.float32, device=DEVICE)
 
         imputed_all = torch.zeros((n, N_FEATURES), dtype=torch.float32, device=DEVICE)
-        temp_ring_buffer = DeviceRingBuffer()
         for pid, idxs in patient_reading_indices.items():
             for global_i in idxs:
-                imputed_all[global_i] = temp_ring_buffer.push_and_impute(
+                imputed_all[global_i] = self.ring_buffer.push_and_impute(
                     pid, X_raw[global_i]
                 )
 
@@ -514,9 +516,14 @@ class TabNetEngine:
         }
 
     def train_from_db(self, max_samples: int = 500_000,
-                      epochs: int = DEFAULT_EPOCHS, batch_size: int = DEFAULT_BATCH_SIZE):
+                      epochs: int = DEFAULT_EPOCHS, batch_size: int = DEFAULT_BATCH_SIZE,
+                      output_path: Optional[str] = None):
+        from datetime import date as _date
         import pandas as pd
         from data import logger as data_logger
+
+        if output_path is not None:
+            self.checkpoint_path = output_path
 
         print("\n" + "=" * 60)
         print("  HEARTH AI — Model Training")
@@ -547,13 +554,44 @@ class TabNetEngine:
         df["status"] = derive_severity_vectorized(df)
 
         df = df.reset_index(drop=True)
+        if "sim_date" not in df.columns:
+            if "timestamp" in df.columns:
+                df["sim_date"] = df["timestamp"].astype(str).str.slice(0, 10)
+            else:
+                df["sim_date"] = ""
+        elif "timestamp" in df.columns:
+            missing_date = df["sim_date"].isna() | (df["sim_date"].astype(str).str.strip() == "")
+            if missing_date.any():
+                df.loc[missing_date, "sim_date"] = df.loc[missing_date, "timestamp"].astype(str).str.slice(0, 10)
+
+        date_to_ord: Dict[str, Optional[int]] = {}
+        for d_str in df["sim_date"].dropna().unique():
+            s = str(d_str)[:10]
+            try:
+                date_to_ord[d_str] = _date.fromisoformat(s).toordinal()
+            except ValueError:
+                date_to_ord[d_str] = None
+
+        ordinals_arr = df["sim_date"].map(date_to_ord).tolist()
         y_risk_arr = np.zeros(len(df), dtype=np.float32)
         for _, grp in df.groupby("patient_id", sort=False):
             idxs     = grp.index.tolist()
             statuses = grp["status"].values
-            for ii, orig_idx in enumerate(idxs):
-                lookahead = statuses[ii + 1 : ii + 8]
-                if "Critical" in lookahead:
+            crit_ordinals = {
+                ordinals_arr[orig_idx]
+                for orig_idx, st in zip(idxs, statuses)
+                if st == "Critical" and ordinals_arr[orig_idx] is not None
+            }
+            if not crit_ordinals:
+                continue
+            risk_ordinals = {
+                c_ord - offset
+                for c_ord in crit_ordinals
+                for offset in range(1, LOOKAHEAD_DAYS + 1)
+            }
+            for orig_idx in idxs:
+                d_ord = ordinals_arr[orig_idx]
+                if d_ord is not None and d_ord in risk_ordinals:
                     y_risk_arr[orig_idx] = 1.0
 
         ROLLING_WINDOW = 10
@@ -760,8 +798,8 @@ class TabNetEngine:
                 print(f"       Epoch {epoch+1:2d}/{epochs} | Loss: {avg_loss:.4f} | "
                       f"Acc: {accuracy*100:.1f}% | Critical Recall: {critical_recall*100:.1f}%")
 
-            if critical_recall > best_recall:
-                best_recall = critical_recall
+            if epoch == 0 or critical_recall > best_recall:
+                best_recall = max(best_recall, critical_recall)
                 self._save({"best_critical_recall": best_recall})
 
             scheduler.step(critical_recall)
@@ -920,9 +958,11 @@ if __name__ == "__main__":
     parser.add_argument("--epochs",      type=int, default=30)
     parser.add_argument("--batch-size",  type=int, default=2048)
     parser.add_argument("--max-samples", type=int, default=500000)
+    parser.add_argument("--output",      type=str, default=None)
     args = parser.parse_args()
     get_engine().train_from_db(
         max_samples=args.max_samples,
         epochs=args.epochs,
         batch_size=args.batch_size,
+        output_path=args.output,
     )

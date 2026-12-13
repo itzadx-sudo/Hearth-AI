@@ -137,13 +137,13 @@ def main():
 
             r_raw = input("Sensor reads/hour   (default 12):  ").strip()
             tr_rph = int(r_raw) if r_raw else 12
-            tr_rph = max(1, min(tr_rph, 60))
+            tr_rph = max(1, min(tr_rph, 24))
         except (ValueError, EOFError, KeyboardInterrupt):
             print("[ERROR] Invalid input.")
             return
 
         print()
-        print(f"[1/2] Generating training data ({tr_patients} patients, {tr_days} days, {tr_rph} reads/hr)...")
+        print(f"[1/3] Generating training data ({tr_patients} patients, {tr_days} days, {tr_rph} reads/hr)...")
         try:
             from data.generator import generate_to_db
             generate_to_db(
@@ -155,22 +155,35 @@ def main():
             print(f"[ERROR] Data generation failed: {e}")
             return
 
-        print("[2/2] Training TabNet model...")
+        print("[2/3] Training Stage-1 TabNet status model...")
         try:
             from model.engine import get_engine
             get_engine().train_from_db()
         except Exception as e:
-            print(f"[ERROR] Training failed: {e}")
+            print(f"[ERROR] Stage-1 training failed: {e}")
             return
 
-        print("[OK] Model trained successfully.\n")
+        print("[3/3] Training Stage-2 7-Day Risk TabNet model...")
+        try:
+            from model.predictor import get_predictor
+            get_predictor().train_from_db()
+        except Exception as e:
+            print(f"[WARN] Stage-2 risk training failed ({e}) — will use Stage-1 fallback.")
+
+        print("[OK] Model training complete.\n")
+
+    from config import DEFAULT_READINGS_PER_HOUR, MAX_READINGS_PER_HOUR
 
     try:
         n_raw = input("\nLive patients  [1-500]  (default 50): ").strip()
         n_patients = int(n_raw) if n_raw else 50
         n_patients = max(1, min(n_patients, 500))
 
-        t_raw = input("Tick rate (s)  [0.5-30] (default 2.0): ").strip()
+        r_raw = input(f"Reads/hour     [1-{MAX_READINGS_PER_HOUR}]   (default {DEFAULT_READINGS_PER_HOUR}): ").strip()
+        reads_per_hr = int(r_raw) if r_raw else DEFAULT_READINGS_PER_HOUR
+        reads_per_hr = max(1, min(reads_per_hr, MAX_READINGS_PER_HOUR))
+
+        t_raw = input("Sec per day    [0.5-30] (default 2.0): ").strip()
         tick  = float(t_raw) if t_raw else 2.0
         tick  = max(0.5, min(tick, 30.0))
 
@@ -181,9 +194,10 @@ def main():
         return
 
     live_env = {
-        'LIVE_N_PATIENTS':   str(n_patients),
-        'LIVE_TICK_SECONDS': f"{tick:.1f}",
-        'HEARTH_LIVE_MODE':  '1',
+        'LIVE_N_PATIENTS':        str(n_patients),
+        'LIVE_READINGS_PER_HOUR': str(reads_per_hr),
+        'LIVE_TICK_SECONDS':      f"{tick:.1f}",
+        'HEARTH_LIVE_MODE':       '1',
     }
 
     server = _launch("[1/3] Launching AI Server...", os.path.join("server", "ai_server.py"),
@@ -202,7 +216,7 @@ def main():
     _free_port(port)
     run_gui_in_thread(port=port, open_browser=True)
 
-    print(f" HEARTH AI LIVE + DASHBOARD — {n_patients} patients @ {tick:.1f}s/tick")
+    print(f" HEARTH AI LIVE + DASHBOARD — {n_patients} patients × {reads_per_hr}/hr ({reads_per_hr * 24}/day) @ {tick:.1f}s/day")
     print(f" Dashboard: http://localhost:{port}  |  Press Ctrl+C to stop.\n")
 
     try:

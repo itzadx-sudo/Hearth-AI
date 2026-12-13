@@ -272,8 +272,8 @@ def _unhealthy_reading(profile: str, base: dict) -> dict:
 
 
 # critical events are the ones that should trigger alerts
-def _critical_reading(base: dict) -> dict:
-    event = random.choice(_CRITICAL_EVENTS)
+def _critical_reading(base: dict, event: Optional[str] = None) -> dict:
+    event = event or random.choice(_CRITICAL_EVENTS)
 
     hr   = base["hr"]   + random.gauss(0, 2)
     sbp  = base["sbp"]  + random.gauss(0, 3)
@@ -349,52 +349,191 @@ def inject_sensor_dropout(reading: dict, noise_rng: random.Random) -> dict:
 
 
 
+_DAILY_CRISIS_PROB = {
+    "independent": 0.015,
+    "managed":     0.045,
+    "frail":       0.110,
+}
+
+_PRODROME_TO_EVENT = {
+    "respiratory":  "severe_hypoxia",
+    "sepsis":       "silent_sepsis",
+    "fever":        "severe_fever",
+    "cardiac":      "geriatric_cardiac_distress",
+    "hypertensive": "hypertensive_crisis",
+}
+
+_PRODROME_KINDS = list(_PRODROME_TO_EVENT.keys())
+
+
+class PatientTrajectory:
+    """Per-patient physiological state with multi-day pre-crisis deterioration."""
+
+    def __init__(self, patient_id: int, profile: Optional[str] = None,
+                 seed: Optional[int] = None):
+        self.patient_id = patient_id
+        if profile is None:
+            profiles, weights = zip(*_PROFILE_WEIGHTS)
+            profile = random.choices(profiles, weights=weights, k=1)[0]
+        self.profile = profile
+        self.base = _base_vitals(self.profile)
+        self.noise_rng = random.Random(
+            seed if seed is not None else patient_id * 31337
+        )
+
+        # deterioration / episode state
+        self.crit_left = 0
+        self.crit_event: Optional[str] = None
+        self.prodrome_kind: Optional[str] = None
+        self.prodrome_total_days = 0
+        self.prodrome_days_left = 0
+        self.crisis_slot: Optional[int] = None
+        self.cooldown_days = 0
+
+    def begin_day(self, readings_per_day: int):
+        """Advance multi-day trajectory state by one simulated day."""
+        self.crisis_slot = None
+        if self.cooldown_days > 0:
+            self.cooldown_days -= 1
+            return
+
+        if self.prodrome_kind is not None:
+            self.prodrome_days_left -= 1
+            if self.prodrome_days_left <= 0:
+                # schedule acute critical episode during this day
+                self.crisis_slot = random.randint(0, max(0, readings_per_day - 1))
+                self.crit_event = _PRODROME_TO_EVENT.get(self.prodrome_kind)
+                self.prodrome_kind = None
+                self.prodrome_total_days = 0
+                self.cooldown_days = 1
+            return
+
+        # decide whether a new crisis sequence begins today
+        if random.random() < _DAILY_CRISIS_PROB.get(self.profile, 0.04):
+            if random.random() < 0.80:
+                # ~80% of crises have a 1–3 day clinical prodrome
+                self.prodrome_kind = random.choice(_PRODROME_KINDS)
+                self.prodrome_total_days = random.randint(1, 3)
+                self.prodrome_days_left = self.prodrome_total_days
+            else:
+                # ~20% acute/sudden onset with no prior prodrome
+                self.crisis_slot = random.randint(0, max(0, readings_per_day - 1))
+                self.crit_event = random.choice(_CRITICAL_EVENTS)
+                self.cooldown_days = 1
+
+    def _effective_base(self) -> Tuple[dict, float]:
+        """Return baseline shifted into a pre-critical (Unhealthy) warning zone."""
+        if self.prodrome_kind is None or self.prodrome_total_days <= 0:
+            return self.base, 0.0
+        elapsed = self.prodrome_total_days - self.prodrome_days_left + 1
+        sev = min(1.0, max(0.25, elapsed / float(self.prodrome_total_days)))
+        b = self.base.copy()
+        if self.prodrome_kind == "respiratory":
+            b["spo2"] = max(92.5, b["spo2"] - (1.5 + 2.0 * sev))
+            b["hr"]   = min(115.0, b["hr"] + (5.0 + 12.0 * sev))
+            b["temp"] = min(38.4, b["temp"] + (0.2 + 0.5 * sev))
+        elif self.prodrome_kind == "sepsis":
+            b["hr"]   = min(115.0, b["hr"] + (6.0 + 14.0 * sev))
+            b["sbp"]  = max(100.0, b["sbp"] - (6.0 + 12.0 * sev))
+            b["spo2"] = max(92.5, b["spo2"] - (1.0 + 2.0 * sev))
+            b["temp"] = min(38.5, b["temp"] + (0.4 + 0.8 * sev))
+        elif self.prodrome_kind == "fever":
+            b["temp"] = min(38.6, b["temp"] + (0.5 + 1.0 * sev))
+            b["hr"]   = min(116.0, b["hr"] + (6.0 + 14.0 * sev))
+            b["spo2"] = max(93.0, b["spo2"] - (1.0 + 1.5 * sev))
+        elif self.prodrome_kind == "cardiac":
+            b["hr"]   = min(114.0, b["hr"] + (6.0 + 13.0 * sev))
+            b["sbp"]  = max(102.0, b["sbp"] - (8.0 + 14.0 * sev))
+            b["dbp"]  = max(50.0, b["dbp"] - (3.0 + 7.0 * sev))
+        elif self.prodrome_kind == "hypertensive":
+            b["sbp"]  = min(195.0, b["sbp"] + (14.0 + 28.0 * sev))
+            b["dbp"]  = min(110.0, b["dbp"] + (6.0 + 14.0 * sev))
+            b["hr"]   = min(112.0, b["hr"] + (4.0 + 8.0 * sev))
+        return b, sev
+
+    def sample_slot(self, hour: int, slot_idx: int) -> dict:
+        v = _VITALS[self.profile]
+        eff_base, prodrome_sev = self._effective_base()
+
+        if self.crit_left > 0:
+            raw = _critical_reading(eff_base, event=self.crit_event)
+            self.crit_left -= 1
+            if self.crit_left == 0:
+                self.crit_event = None
+        elif self.crisis_slot is not None and slot_idx == self.crisis_slot:
+            raw = _critical_reading(eff_base, event=self.crit_event)
+            self.crit_left = random.randint(2, 6)
+            self.crisis_slot = None
+        elif random.random() < min(0.65, v["unhealthy_prob"] + 0.30 * prodrome_sev):
+            raw = _unhealthy_reading(self.profile, eff_base)
+        else:
+            raw = _healthy_reading(self.profile, eff_base, hour)
+            if prodrome_sev > 0.0 and raw["activity"] > 1:
+                # patients moving toward a crisis naturally become less active
+                if random.random() < 0.7 * prodrome_sev:
+                    raw["activity"] = 0
+
+        return raw
+
+    def generate_day(self, sim_date: datetime, readings_per_hour: int) -> List[dict]:
+        """Generate all N = readings_per_hour * 24 readings for one simulated day."""
+        readings_per_day = readings_per_hour * 24
+        interval = timedelta(minutes=60.0 / readings_per_hour)
+        self.begin_day(readings_per_day)
+
+        day_start = sim_date.replace(hour=0, minute=0, second=0, microsecond=0)
+        readings = []
+        for slot in range(readings_per_day):
+            ts_dt = day_start + slot * interval
+            raw = self.sample_slot(ts_dt.hour, slot)
+            dropped = inject_sensor_dropout(raw, self.noise_rng)
+            hr = dropped["hr"]
+            temp = dropped["temp"]
+            spo2 = dropped["spo2"]
+            readings.append({
+                "patient_id":   self.patient_id,
+                "timestamp":    ts_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "heart_rate":   None if (isinstance(hr, float) and math.isnan(hr)) else hr,
+                "systolic_bp":  dropped["sbp"],
+                "diastolic_bp": dropped["dbp"],
+                "body_temp":    None if (isinstance(temp, float) and math.isnan(temp)) else temp,
+                "spo2":         None if (isinstance(spo2, float) and math.isnan(spo2)) else spo2,
+                "activity":     dropped["activity"],
+                "_status":      raw["status"],
+            })
+        return readings
+
+
 def _generate_patient_chunk(args):
     patient_ids, profiles_chunk, num_days, readings_per_hour, seed_offset = args
 
     random.seed(42 + seed_offset)
     np.random.seed(42 + seed_offset)
-    noise_rng = random.Random(1337 + seed_offset)
 
     readings_per_day = readings_per_hour * 24
     interval = timedelta(minutes=60.0 / readings_per_hour)
-    drain_per_reading = 0.5 / readings_per_day
     start_dt = datetime(2024, 1, 1, 0, 0, 0)
 
     batch = []
     counts = {"Healthy": 0, "Unhealthy": 0, "Critical": 0}
 
     for patient_id, profile in zip(patient_ids, profiles_chunk):
-        v = _VITALS[profile]
-        base = _base_vitals(profile)
-        battery = random.uniform(70, 100)
-        crit_left = 0
+        traj = PatientTrajectory(
+            patient_id=patient_id,
+            profile=profile,
+            seed=1337 + seed_offset + patient_id,
+        )
         patient_time = start_dt
 
         for _day in range(num_days):
-            for _slot in range(readings_per_day):
+            traj.begin_day(readings_per_day)
+            for slot in range(readings_per_day):
                 hour = patient_time.hour
-
-                if crit_left > 0:
-                    reading = _critical_reading(base)
-                    crit_left -= 1
-                elif random.random() < v["critical_prob"]:
-                    reading = _critical_reading(base)
-                    crit_left = random.randint(1, 4)
-                elif random.random() < v["unhealthy_prob"]:
-                    reading = _unhealthy_reading(profile, base)
-                else:
-                    reading = _healthy_reading(profile, base, hour)
-
+                reading = traj.sample_slot(hour, slot)
                 counts[reading["status"]] = counts.get(reading["status"], 0) + 1
 
-                battery = max(5.0, battery - drain_per_reading)
-                if random.random() < 0.0005:
-                    battery = random.uniform(85, 100)
-
                 ts = patient_time.strftime("%Y-%m-%d %H:%M:%S")
-
-                reading_with_nan = inject_sensor_dropout(reading, noise_rng)
+                reading_with_nan = inject_sensor_dropout(reading, traj.noise_rng)
 
                 batch.append((
                     patient_id, ts, ts[:10],
@@ -437,7 +576,7 @@ def generate_to_db(num_patients: int, num_days: int, readings_per_hour: int = 15
     patient_ids = list(range(1, num_patients + 1))
 
     n_workers = max(1, os.cpu_count() or 1)
-    chunk_size = min(50, (num_patients + n_workers - 1) // n_workers)
+    chunk_size = min(10, max(1, (num_patients + n_workers * 4 - 1) // (n_workers * 4)))
     chunks = [
         (
             patient_ids[i: i + chunk_size],
@@ -457,9 +596,14 @@ def generate_to_db(num_patients: int, num_days: int, readings_per_hour: int = 15
     )
 
     conn = sqlite3.connect(_dl.SENSOR_DB_PATH)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA cache_size=-32000")
+    conn.execute("PRAGMA synchronous=OFF")
+    conn.execute("PRAGMA journal_mode=MEMORY")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA cache_size=-64000")
+    # Drop secondary indexes during bulk insert, rebuild once at the end
+    conn.execute("DROP INDEX IF EXISTS idx_sensor_sim_date")
+    conn.execute("DROP INDEX IF EXISTS idx_sensor_patient_id")
+    conn.commit()
 
     total_written = 0
     all_counts = {"Healthy": 0, "Unhealthy": 0, "Critical": 0}
@@ -468,16 +612,26 @@ def generate_to_db(num_patients: int, num_days: int, readings_per_hour: int = 15
         with Pool(processes=n_workers) as pool:
             for chunk_idx, (rows, counts) in enumerate(
                     pool.imap_unordered(_generate_patient_chunk, chunks)):
-                for i in range(0, len(rows), batch_size):
-                    conn.executemany(_INSERT_SQL, rows[i: i + batch_size])
-                    conn.commit()
-                    total_written += len(rows[i: i + batch_size])
+                conn.executemany(_INSERT_SQL, rows)
+                conn.commit()
+                total_written += len(rows)
                 for k in counts:
                     all_counts[k] = all_counts.get(k, 0) + counts[k]
 
                 pct = (chunk_idx + 1) / len(chunks) * 100
                 print(f"  [{pct:5.1f}%] Chunk {chunk_idx+1}/{len(chunks)} | "
-                      f"{total_written:>12,} records written")
+                      f"{total_written:>12,} records written", flush=True)
+
+        print("\n  Building SQLite indexes...", flush=True)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sensor_sim_date ON sensor_data(sim_date)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sensor_patient_id ON sensor_data(patient_id)"
+        )
+        conn.commit()
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
     finally:
         conn.close()
 
@@ -607,7 +761,7 @@ if __name__ == "__main__":
 
     num_patients      = _prompt_int("Number of patients   [1-5000]", 50,  1, 5000)
     num_days          = _prompt_int("Days per patient     [1-730] ", 30,  1,  730)
-    readings_per_hour = _prompt_int("Readings per hour    [1-20]  ", 15,  1,   20)
+    readings_per_hour = _prompt_int("Readings per hour    [1-24]  ", 12,  1,   24)
 
     total = num_patients * num_days * readings_per_hour * 24
     print(f"\n  Will generate {total:,} records → {db_name}")

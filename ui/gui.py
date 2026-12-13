@@ -21,7 +21,7 @@ except ImportError:
 from server import alert_engine
 from server import api
 from data import logger as live_db
-from model.engine import get_engine as _get_engine
+from model.predictor import get_predictor as _get_predictor, RISK_CHECKPOINT_PATH as _RISK_CKPT_PATH
 
 from auth import db as auth_db
 import secrets
@@ -47,8 +47,8 @@ _pred_cache: dict = {}
 _pred_lock = threading.Lock()
 
 def _refresh_pred_cache():
-    engine = _safe(_get_engine)
-    if not engine or not getattr(engine, 'is_ready', False):
+    predictor = _safe(_get_predictor)
+    if not predictor or not getattr(predictor, 'is_ready', False):
         return
     try:
         pids = _safe(live_db.get_all_patient_ids_in_db2, default=[])
@@ -60,7 +60,7 @@ def _refresh_pred_cache():
             if len(window) < 7:
                 continue
             try:
-                result = engine.predict_risk(str(pid), window)
+                result = predictor.run_prediction_with_rows(int(pid), window)
                 if result and 'error' not in result:
                     new_cache[int(pid)] = {
                         'patient_id': int(pid),
@@ -135,7 +135,13 @@ def _scoped_health(patient_ids, sid=None, summary=None):
     else:
         health = live_db.get_history_counts(patient_ids)
         model_status = 'loaded' if os.path.exists(api.CHECKPOINT_PATH) else 'missing'
-        health.update(model_status=model_status, predictor_status=model_status)
+        if os.path.exists(_RISK_CKPT_PATH):
+            predictor_status = 'loaded'
+        elif model_status == 'loaded':
+            predictor_status = 'fallback'
+        else:
+            predictor_status = 'missing'
+        health.update(model_status=model_status, predictor_status=predictor_status)
         if sid:
             health['total_patients'] = (summary or {}).get('total_patients', 0)
     health['live_ticks'] = (summary or {}).get('total_ticks', 0)
@@ -150,7 +156,8 @@ def _scoped_patients(sid, patient_ids):
         for row in patients:
             prediction = predictions.get(row['patient_id'], {})
             row.update(risk_score=prediction.get('risk_score', 0.0), risk_label=prediction.get('risk_label', '—'),
-                       worst_status=row.get('status', 'Unknown'), sim_date=row.get('tick_time', ''),
+                       worst_status=row.get('worst_status') or row.get('status', 'Unknown'),
+                       sim_date=row.get('sim_date') or row.get('tick_time', ''),
                        avg_heart_rate=row.get('heart_rate'), avg_systolic=row.get('systolic_bp'),
                        avg_diastolic=row.get('diastolic_bp'), avg_temp=row.get('body_temp'), avg_spo2=row.get('spo2'))
     else:
@@ -328,22 +335,25 @@ def api_patient_detail(pid):
             import json as _json
             try: pred["top_factors"] = _json.loads(pred["top_factors"])
             except Exception: pass
+        ctx = _safe(api.compute_context_metrics_from_window, window[-7:], default={}) or {}
         return jsonify({
             "patient_id":     pid,
             "current_status": {
-                "worst_status":   latest.get("status"),
-                "sim_date":       latest.get("tick_time"),
+                "worst_status":   latest.get("worst_status") or latest.get("status"),
+                "sim_date":       latest.get("sim_date") or latest.get("tick_time"),
                 "avg_heart_rate": latest.get("heart_rate"),
                 "avg_systolic":   latest.get("systolic_bp"),
                 "avg_diastolic":  latest.get("diastolic_bp"),
                 "avg_temp":       latest.get("body_temp"),
                 "avg_spo2":       latest.get("spo2"),
                 "confidence":     latest.get("confidence"),
+                "total_readings": latest.get("total_readings"),
+                "critical_count": latest.get("critical_count"),
             },
             "latest_prediction": pred,
-            "context_metrics":   {},
+            "context_metrics":   ctx,
             "vitals_trend": {
-                "dates":       [r.get("tick_time", "") for r in window],
+                "dates":       [r.get("sim_date") or r.get("tick_time", "") for r in window],
                 "heart_rate":  [r.get("heart_rate")   for r in window],
                 "systolic_bp": [r.get("systolic_bp")  for r in window],
                 "body_temp":   [r.get("body_temp")    for r in window],
@@ -358,11 +368,12 @@ def api_patient_detail(pid):
     if pred is None:
         stored = detail.get('predictions', [])
         pred   = stored[0] if stored else None
+    hist_ctx = _safe(api.compute_context_metrics_from_window, detail.get('history', [])[-7:], default={}) or {}
     return jsonify({
         'patient_id':        pid,
         'current_status':    detail.get('current_status'),
         'latest_prediction': pred,
-        'context_metrics':   {},
+        'context_metrics':   hist_ctx,
         'vitals_trend':      detail.get('vitals_trend'),
         'history':           detail.get('history', []),
         'predictions':       detail.get('predictions', []),

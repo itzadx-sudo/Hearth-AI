@@ -63,6 +63,84 @@ async def check_and_alert(patient_id, result, *, session_id=None, tick=None, tic
     return alert
 
 
+async def check_readings_and_alert(patient_id, reading_results, *, session_id=None, tick=None, tick_time=None):
+    if not reading_results:
+        return None
+
+    key = (session_id, patient_id)
+    trigger_count = 0
+    critical_count = 0
+    best_reading = None
+    best_conf = -1.0
+
+    with _streak_lock:
+        if session_id is not None and tick is not None:
+            last_tick = _patient_last_tick.get(key)
+            if last_tick is not None and tick <= last_tick:
+                return None
+            if last_tick is not None and tick != last_tick + 1:
+                _patient_critical_streak.pop(key, None)
+            _patient_last_tick[key] = tick
+
+        streak = _patient_critical_streak.get(key, 0)
+        for res in reading_results:
+            if res.get("status") != "Critical":
+                streak = 0
+                continue
+            critical_count += 1
+            streak += 1
+            if streak >= DEBOUNCE_THRESHOLD:
+                trigger_count += 1
+                conf = float(res.get("confidence", 0.0) or 0.0)
+                if best_reading is None or conf > best_conf:
+                    best_conf = conf
+                    best_reading = res
+                streak = 0
+
+        if streak > 0:
+            _patient_critical_streak[key] = streak
+        else:
+            _patient_critical_streak.pop(key, None)
+
+    if trigger_count == 0 or best_reading is None:
+        return None
+
+    alert = {
+        "timestamp":      tick_time or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "patient_id":     patient_id,
+        "status":         best_reading.get("status", "Critical"),
+        "confidence":     round(float(best_reading.get("confidence", 0.0) or 0.0), 4),
+        "vitals":         best_reading.get("input_used", {}),
+        "critical_count": critical_count,
+        "trigger_count":  trigger_count,
+    }
+
+    details = {
+        "vitals":         alert["vitals"],
+        "critical_count": critical_count,
+        "trigger_count":  trigger_count,
+    }
+
+    if session_id is not None:
+        alert["session_id"] = session_id
+        alert["tick"] = tick
+        data_logger.store_live_alert(
+            session_id, tick, alert["timestamp"], patient_id,
+            "critical", alert["status"],
+            confidence=alert["confidence"], details=details,
+        )
+    else:
+        details["confidence"] = alert["confidence"]
+        data_logger.store_alert(
+            patient_id, alert_type="critical",
+            severity=alert["status"], details=details,
+        )
+
+    with _queue_lock:
+        _alert_queue.append(alert)
+    return alert
+
+
 async def get_alerts(limit=None) -> list:
     with _queue_lock:
         alerts = list(reversed(_alert_queue))

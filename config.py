@@ -5,7 +5,11 @@ SERVER_HOST         = "127.0.0.1"
 SERVER_PORT         = 65432
 DEVICE_ADAPTER_PORT = 65431
 DASHBOARD_PORT      = 8050
-MAX_MSG_BYTES       = 10 * 1024 * 1024   # 10 MB hard cap on incoming TCP frames
+MAX_MSG_BYTES       = 128 * 1024 * 1024  # 128 MB hard cap on incoming TCP frames
+
+# simulation defaults
+DEFAULT_READINGS_PER_HOUR = 12   # readings per patient per simulated hour (1-24)
+MAX_READINGS_PER_HOUR     = 24
 
 # inference
 PREDICT_EVERY_N          = 1     # run inference every N ticks
@@ -60,3 +64,9 @@ DEFAULT_EPOCHS       = 30
 DEFAULT_BATCH_SIZE   = 2048
 DEFAULT_LR           = 0.02
 DEFAULT_WEIGHT_DECAY = 1e-5
+
+# stage-2 7-day risk model training defaults
+RISK_MODEL_EPOCHS       = 40
+RISK_MODEL_BATCH_SIZE   = 256
+RISK_MODEL_LR           = 0.005
+RISK_MODEL_WEIGHT_DECAY = 1e-4

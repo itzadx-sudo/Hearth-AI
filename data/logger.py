@@ -708,20 +708,32 @@ def init_live_db():
         try:
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS live_tick_results (
-                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                    session_id   TEXT    NOT NULL,
-                    tick         INTEGER NOT NULL,
-                    tick_time    TEXT    NOT NULL,
-                    patient_id   INTEGER NOT NULL,
-                    status       TEXT,
-                    confidence   REAL,
-                    heart_rate   REAL,
-                    systolic_bp  REAL,
-                    diastolic_bp REAL,
-                    body_temp    REAL,
-                    spo2         REAL,
-                    activity     INTEGER,
-                    attention_weights TEXT
+                    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id           TEXT    NOT NULL,
+                    tick                 INTEGER NOT NULL,
+                    tick_time            TEXT    NOT NULL,
+                    sim_date             TEXT,
+                    patient_id           INTEGER NOT NULL,
+                    status               TEXT,
+                    worst_status         TEXT,
+                    confidence           REAL,
+                    avg_confidence       REAL,
+                    heart_rate           REAL,
+                    systolic_bp          REAL,
+                    diastolic_bp         REAL,
+                    body_temp            REAL,
+                    spo2                 REAL,
+                    activity             INTEGER,
+                    max_heart_rate       REAL,
+                    max_systolic         REAL,
+                    max_temp             REAL,
+                    min_spo2             REAL,
+                    activity_ratio       REAL,
+                    critical_count       INTEGER DEFAULT 0,
+                    unhealthy_count      INTEGER DEFAULT 0,
+                    total_readings       INTEGER DEFAULT 1,
+                    low_confidence_count INTEGER DEFAULT 0,
+                    attention_weights    TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_ltr_sess_pid_tick
                     ON live_tick_results(session_id, patient_id, tick);
@@ -735,6 +747,7 @@ def init_live_db():
                     risk_label       TEXT,
                     risk_score       REAL,
                     top_factors      TEXT,
+                    model            TEXT,
                     window_ticks     INTEGER DEFAULT 7,
                     UNIQUE(session_id, computed_at_tick, patient_id)
                         ON CONFLICT REPLACE
@@ -756,6 +769,30 @@ def init_live_db():
                 CREATE INDEX IF NOT EXISTS idx_live_alert_session_patient
                     ON live_alerts(session_id, patient_id, id DESC);
             """)
+            # Safe schema migrations for existing hearth_live.db files
+            _ltr_migrations = [
+                ("sim_date",             "TEXT"),
+                ("worst_status",         "TEXT"),
+                ("avg_confidence",       "REAL"),
+                ("max_heart_rate",       "REAL"),
+                ("max_systolic",         "REAL"),
+                ("max_temp",             "REAL"),
+                ("min_spo2",             "REAL"),
+                ("activity_ratio",       "REAL"),
+                ("critical_count",       "INTEGER DEFAULT 0"),
+                ("unhealthy_count",      "INTEGER DEFAULT 0"),
+                ("total_readings",       "INTEGER DEFAULT 1"),
+                ("low_confidence_count", "INTEGER DEFAULT 0"),
+            ]
+            for col_name, col_type in _ltr_migrations:
+                try:
+                    conn.execute(f"ALTER TABLE live_tick_results ADD COLUMN {col_name} {col_type}")
+                except sqlite3.OperationalError:
+                    pass
+            try:
+                conn.execute("ALTER TABLE live_predictions ADD COLUMN model TEXT")
+            except sqlite3.OperationalError:
+                pass
             conn.commit()
         finally:
             conn.close()
@@ -764,24 +801,59 @@ def init_live_db():
 
 def store_tick_results(session_id: str, tick: int, tick_time: str,
                        patient_results: list):
-    # write all patient results for this tick in one transaction
-    rows = [
-        (
+    init_live_db()
+    # write all patient daily summary results for this tick in one transaction
+    rows = []
+    for r in patient_results:
+        status = r.get("status")
+        total_readings = r.get("total_readings", 1)
+        crit_cnt = r.get("critical_count")
+        if crit_cnt is None:
+            crit_cnt = 1 if status == "Critical" else 0
+        unh_cnt = r.get("unhealthy_count")
+        if unh_cnt is None:
+            unh_cnt = 1 if status == "Unhealthy" else 0
+        hr = r.get("heart_rate")
+        sbp = r.get("systolic_bp")
+        temp = r.get("body_temp")
+        spo2 = r.get("spo2")
+        act = r.get("activity")
+        act_ratio = r.get("activity_ratio")
+        if act_ratio is None and act is not None:
+            try:
+                act_ratio = 1.0 if float(act) >= 3 else 0.0
+            except (TypeError, ValueError):
+                act_ratio = 0.0
+        rows.append((
             session_id, tick, tick_time,
-            r["patient_id"], r.get("status"), r.get("confidence"),
-            r.get("heart_rate"), r.get("systolic_bp"), r.get("diastolic_bp"),
-            r.get("body_temp"), r.get("spo2"), r.get("activity"),
+            r.get("sim_date") or tick_time[:10],
+            r["patient_id"],
+            status,
+            r.get("worst_status") or status,
+            r.get("confidence"),
+            r.get("avg_confidence") if r.get("avg_confidence") is not None else r.get("confidence"),
+            hr, sbp, r.get("diastolic_bp"), temp, spo2, act,
+            r.get("max_heart_rate") if r.get("max_heart_rate") is not None else hr,
+            r.get("max_systolic")   if r.get("max_systolic")   is not None else sbp,
+            r.get("max_temp")       if r.get("max_temp")       is not None else temp,
+            r.get("min_spo2")       if r.get("min_spo2")       is not None else spo2,
+            act_ratio,
+            crit_cnt,
+            unh_cnt,
+            total_readings,
+            r.get("low_confidence_count", 0),
             json.dumps(r.get("attention")) if r.get("attention") else None,
-        )
-        for r in patient_results
-    ]
+        ))
     conn = _live_conn()
     try:
         conn.executemany(
             "INSERT INTO live_tick_results "
-            "(session_id, tick, tick_time, patient_id, status, confidence, "
-            "heart_rate, systolic_bp, diastolic_bp, body_temp, spo2, activity, attention_weights) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "(session_id, tick, tick_time, sim_date, patient_id, status, worst_status, "
+            "confidence, avg_confidence, heart_rate, systolic_bp, diastolic_bp, body_temp, "
+            "spo2, activity, max_heart_rate, max_systolic, max_temp, min_spo2, "
+            "activity_ratio, critical_count, unhealthy_count, total_readings, "
+            "low_confidence_count, attention_weights) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             rows,
         )
         conn.commit()
@@ -790,7 +862,8 @@ def store_tick_results(session_id: str, tick: int, tick_time: str,
 
 
 def get_patient_window(session_id: str, patient_id: int, limit: int = 7) -> list:
-    # fetch last N tick results for a patient
+    init_live_db()
+    # fetch last N daily/tick summary results for a patient
     conn = _live_conn()
     try:
         rows = conn.execute(
@@ -801,29 +874,40 @@ def get_patient_window(session_id: str, patient_id: int, limit: int = 7) -> list
         ).fetchall()
     finally:
         conn.close()
-    # reverse so it's oldest-first, map status -> worst_status for predict_risk()
+    # reverse so it's oldest-first, expose daily_summaries-compatible aliases
     result = []
     for r in reversed(rows):
         d = dict(r)
-        d["worst_status"] = d.get("status")
+        d["worst_status"] = d.get("worst_status") or d.get("status")
+        d.setdefault("avg_heart_rate", d.get("heart_rate"))
+        d.setdefault("avg_systolic",   d.get("systolic_bp"))
+        d.setdefault("avg_diastolic",  d.get("diastolic_bp"))
+        d.setdefault("avg_temp",       d.get("body_temp"))
+        d.setdefault("avg_spo2",       d.get("spo2"))
+        d.setdefault("dominant_activity", d.get("activity"))
+        if d.get("avg_confidence") is None:
+            d["avg_confidence"] = d.get("confidence")
         result.append(d)
     return result
 
 
 def store_live_prediction(session_id: str, tick: int, tick_time: str,
                           patient_id: int, result: dict):
-    # queue a 7-day risk prediction write
+    init_live_db()
+    # store a 7-day risk prediction
     conn = _live_conn()
     try:
         conn.execute(
             "INSERT OR REPLACE INTO live_predictions "
             "(session_id, computed_at_tick, computed_at_time, patient_id, "
-            "risk_label, risk_score, top_factors, window_ticks) "
-            "VALUES (?,?,?,?,?,?,?,7)",
+            "risk_label, risk_score, top_factors, model, window_ticks) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
             (
                 session_id, tick, tick_time, patient_id,
                 result.get("risk_label"), result.get("risk_score"),
                 json.dumps(result.get("top_factors", [])),
+                result.get("model"),
+                result.get("window_days", 7),
             ),
         )
         conn.commit()
@@ -958,8 +1042,10 @@ def search_live_patient(session_id: str, patient_id: int) -> Optional[dict]:
 
         history = conn.execute(
             """
-            SELECT tick, tick_time, status, confidence, heart_rate, systolic_bp,
-                   diastolic_bp, body_temp, spo2, activity
+            SELECT tick, tick_time, sim_date, status, worst_status, confidence, avg_confidence,
+                   heart_rate, systolic_bp, diastolic_bp, body_temp, spo2, activity,
+                   max_heart_rate, max_systolic, max_temp, min_spo2, activity_ratio,
+                   critical_count, unhealthy_count, total_readings
             FROM live_tick_results
             WHERE session_id=? AND patient_id=?
             ORDER BY tick ASC
