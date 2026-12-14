@@ -10,7 +10,6 @@ venv/
 htmlcov/
 build/
 dist/
-tests/
 
 # Local runtime files
 .DS_Store
