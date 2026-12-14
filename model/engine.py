@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 import sys
-from paths import _data_path
+from paths import _path
 from config import (EXERTION_BIAS_HR, EXERTION_BIAS_SBP, RING_BUFFER_SIZE,
                     DEFAULT_EPOCHS, DEFAULT_BATCH_SIZE, DEFAULT_LR,
                     DEFAULT_WEIGHT_DECAY, RISK_LABEL_THRESHOLD,
@@ -40,7 +40,7 @@ _DEVICE_LABEL: dict = {
 }
 print(f"[ENGINE] Compute device: {_DEVICE_LABEL.get(DEVICE.type, DEVICE.type)}")
 
-CHECKPOINT_PATH = _data_path("hearth_tabnet.pth")
+CHECKPOINT_PATH = _path("hearth_tabnet.pth")
 
 
 def normalize_vitals_tanaka(reading: dict) -> dict:

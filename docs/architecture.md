@@ -42,7 +42,8 @@ train_colab.py           Colab/CLI trainer for Stage-1 and Stage-2 models (suppo
 ├── hearth_dashboard.html  dashboard markup
 ├── static/              logo asset, dashboard.css, and dashboard.js
 ├── tests/               automated unittest/pytest suite
-├── hearth_tabnet.pth    bundled Stage-1 model checkpoint
+├── hearth_tabnet.pth      Stage-1 model checkpoint (loaded from project root)
+├── hearth_risk_tabnet.pth Stage-2 risk model checkpoint (loaded from project root)
 └── HearthAI.spec        PyInstaller specification
 ```
 

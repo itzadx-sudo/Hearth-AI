@@ -48,6 +48,6 @@ Both backend summaries and frontend highlights share `RISK_LABEL_THRESHOLD` (ser
 | Windows | `%APPDATA%\HearthAI\` (home directory fallback if `APPDATA` is unset) |
 | Linux / other | `~/.hearthai/` |
 
-Runtime files include `hearth_tabnet.pth` (Stage-1), `hearth_risk_tabnet.pth` (Stage-2, optional — falls back to Stage-1 if absent), `hearth_sensor.db`, `hearth_results.db`, `hearth_live.db`, and `user.db`. An existing runtime checkpoint takes precedence over a bundled checkpoint.
+Runtime files in `DATA_DIR` include `hearth_sensor.db`, `hearth_results.db`, `hearth_live.db`, and `user.db`. Model checkpoints (`hearth_tabnet.pth` and `hearth_risk_tabnet.pth`) live in and are loaded directly from the project root directory.
 
 See [Training](training.md#standalone-commands) for the stop, train, and restart procedure.

@@ -31,9 +31,9 @@ from config import (
 from constants import VITALS, coerce_activity
 from model.engine import DEVICE, TabNetEngine, derive_severity_vectorized, get_engine
 from model.layers import TabNet
-from paths import _data_path
+from paths import _path
 
-RISK_CHECKPOINT_PATH = _data_path("hearth_risk_tabnet.pth")
+RISK_CHECKPOINT_PATH = _path("hearth_risk_tabnet.pth")
 
 _SEQ_VITALS: List[str] = list(VITALS)
 

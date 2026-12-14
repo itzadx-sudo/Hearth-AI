@@ -86,7 +86,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument(
         "--install",
         action="store_true",
-        help="Copy trained checkpoint(s) into Hearth AI's runtime DATA_DIR.",
+        help="Copy trained checkpoint(s) into the Hearth AI project root directory.",
     )
     parser.add_argument(
         "--stage1-epochs",
@@ -266,13 +266,13 @@ def main(argv=None) -> int:
         )
 
     if args.install:
-        from paths import _data_path
+        from paths import _path
         for stage_tag, src_path, fname in (
             ("stage1", stage1_path, "hearth_tabnet.pth"),
             ("stage2", stage2_path, "hearth_risk_tabnet.pth"),
         ):
             if args.stage in ("both", stage_tag) and os.path.exists(src_path):
-                dst_path = _data_path(fname)
+                dst_path = _path(fname)
                 if os.path.abspath(src_path) != os.path.abspath(dst_path):
                     shutil.copy2(src_path, dst_path)
                     print(f"  [INSTALLED] {fname} → {dst_path}")
