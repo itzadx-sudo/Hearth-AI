@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -193,14 +194,18 @@ def _scoped_alerts(sid, patient_ids, limit=200):
 
 @app.route("/api/signup", methods=["POST"])
 def api_signup():
-    data = request.json or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON object"}), 400
     username = data.get('username')
     password = data.get('password')
     role = data.get('role', 'guardian')
     if role != 'guardian':
         return jsonify({'error': 'Signup creates guardian accounts only'}), 403
-    if not username or not password:
-        return jsonify({"error": "Missing credentials"}), 400
+    if not isinstance(username, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{3,64}', username):
+        return jsonify({"error": "Username must be 3-64 characters (letters, numbers, _, ., -)"}), 400
+    if not isinstance(password, str) or not (1 <= len(password) <= 128):
+        return jsonify({"error": "Missing or invalid password"}), 400
     success = auth_db.create_user(username, password, role)
     if success:
         return jsonify({"message": "User created"})

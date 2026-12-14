@@ -2,6 +2,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import struct
 import sys
 
@@ -125,7 +126,8 @@ class AsyncHearthServer:
             print(f"{Colors.RED}[ERROR]{Colors.RESET} Malformed JSON payload — skipping")
             return
 
-        sim_date = payload.get("sim_date", "Unknown")
+        raw_sim_date = payload.get("sim_date", "Unknown")
+        sim_date = raw_sim_date if isinstance(raw_sim_date, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_sim_date) else "Unknown"
         readings = payload.get("readings", [])
         if not readings:
             return

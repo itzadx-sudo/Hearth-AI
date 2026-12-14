@@ -598,6 +598,7 @@ body::before{content:'';position:fixed;inset:0;pointer-events:none;z-index:9999;
 </div>
 
 <script>
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 // state
 let PTS=[], ALS=[], aFilt='all', sQ='', IS_LIVE=false; // IS_LIVE flips when server sends live session data
 let vCh=null, dCh=null, tsCh=null;
@@ -855,8 +856,8 @@ function drawAlertPrev(als){
     const c=(a.alert_type||a.type||'')==='critical';
     const conf=a.confidence!=null?((a.confidence||0)*100).toFixed(0)+'% conf':'';
     const html=`<div class="alert-dot ${c?'cr':'pr'}"></div>
-      <div style="flex:1"><div class="alert-title">Patient ${a.patient_id} — ${_tc(a.alert_type||a.type||'Alert')}</div>
-      <div class="alert-meta">${a.sim_date||a.timestamp||''}${conf?' · '+conf:''}</div></div>
+      <div style="flex:1"><div class="alert-title">Patient ${esc(a.patient_id)} — ${esc(_tc(a.alert_type||a.type||'Alert'))}</div>
+      <div class="alert-meta">${esc(a.sim_date||a.timestamp||'')}${conf?' · '+esc(conf):''}</div></div>
       <span class="alert-chip ${c?'cc_':'cw_'}">${c?'Critical':'Predictive'}</span>`;
     if(existingMap[key]){
       existingMap[key].setAttribute('onclick','openModal('+a.patient_id+')');
@@ -1151,11 +1152,11 @@ function _renderPtPage(sorted,pages,animate){
       const tr=document.createElement('tr');
       tr.dataset.pid=pid;
       tr.setAttribute('onclick','openModal('+p.patient_id+')');
-      tr.innerHTML=`<td>#${p.patient_id}</td><td><span class="chip ${ch}">${st}</span></td>
+      tr.innerHTML=`<td>#${esc(p.patient_id)}</td><td><span class="chip ${ch}">${esc(st)}</span></td>
         <td><div class="rb ${cls}" style="width:110px"><div class="rt"><div class="rf${hasSc?'':' pending'}" style="width:${hasSc?sc*100:0}%"></div></div><span class="rv" style="opacity:${hasSc?1:.3}">${hasSc?(sc*100).toFixed(0)+'%':'—'}</span></div></td>
-        <td style="font-size:11px">${p.sim_date||p.tick_time||'—'}</td>
+        <td style="font-size:11px">${esc(p.sim_date||p.tick_time||'—')}</td>
         <td>${_vitalCell(spo2,'%')}</td><td>${_vitalCell(hr,'bpm')}</td><td>${_vitalCell(sbp,'mmHg')}</td>
-        <td><button class="pill" style="font-size:11px;padding:4px 10px" onclick="event.stopPropagation();openModal(${p.patient_id})">Detail</button></td>`;
+        <td><button class="pill" style="font-size:11px;padding:4px 10px" onclick="event.stopPropagation();openModal(${Number(p.patient_id)})">Detail</button></td>`;
       tb.appendChild(tr);
       // fade in
       tr.style.opacity='0';requestAnimationFrame(()=>{tr.style.animation='ptRowIn .18s cubic-bezier(.22,1,.36,1) both';});
@@ -1231,11 +1232,11 @@ function renderLive(d){
       tr.dataset.pid=pid;
       tr.style.cursor='pointer';
       tr.setAttribute('onclick','openModal('+p.patient_id+')');
-      tr.innerHTML=`<td>#${p.patient_id}</td>`
-        +`<td><span class="chip ${chipCls}">${p.risk_label||'—'}</span></td>`
+      tr.innerHTML=`<td>#${esc(p.patient_id)}</td>`
+        +`<td><span class="chip ${chipCls}">${esc(p.risk_label||'—')}</span></td>`
         +`<td><div class="rb ${cls}" style="width:120px"><div class="rt"><div class="rf" style="width:0%"></div></div><span class="rv">${(sc*100).toFixed(0)}%</span></div></td>`
-        +`<td style="font-size:11px;color:var(--ink-muted)">${facStr}</td>`
-        +`<td style="font-size:11px;color:var(--ink-muted)">${p.computed_at_time||'—'}</td>`;
+        +`<td style="font-size:11px;color:var(--ink-muted)">${esc(facStr)}</td>`
+        +`<td style="font-size:11px;color:var(--ink-muted)">${esc(p.computed_at_time||'—')}</td>`;
       tr.style.opacity='0';
       tb.appendChild(tr);
       // stagger + animate bar
@@ -1311,10 +1312,10 @@ function renderAlerts(als){
     let fac=[];try{fac=Array.isArray(a.top_factors)?a.top_factors:[];}catch{}
     const conf=a.confidence!=null?((a.confidence||0)*100).toFixed(0)+'%':'';
     const html=`<div class="alert-dot ${c?'cr':'pr'}"></div>
-      <div style="flex:1"><div class="alert-title">Patient ${a.patient_id} — ${_tc(a.alert_type||a.type||'Alert')}</div>
-      <div class="alert-meta">${a.sim_date||a.timestamp||'—'}${conf?' · '+conf+' conf':''}${a.risk_label?' · '+_tc(a.risk_label):''}</div>
-      ${fac.length?'<div class="alert-meta">'+fac.slice(0,3).join(' · ')+'</div>':''}</div>
-      <span class="alert-chip ${c?'cc_':'cw_'}">${_tc(a.type||a.alert_type||'—')}</span>`;
+      <div style="flex:1"><div class="alert-title">Patient ${esc(a.patient_id)} — ${esc(_tc(a.alert_type||a.type||'Alert'))}</div>
+      <div class="alert-meta">${esc(a.sim_date||a.timestamp||'—')}${conf?' · '+esc(conf)+' conf':''}${a.risk_label?' · '+esc(_tc(a.risk_label)):''}</div>
+      ${fac.length?'<div class="alert-meta">'+fac.slice(0,3).map(f=>esc(_translateFactor(f))).join(' · ')+'</div>':''}</div>
+      <span class="alert-chip ${c?'cc_':'cw_'}">${esc(_tc(a.type||a.alert_type||'—'))}</span>`;
     if(existingMap[key]){
       existingMap[key].innerHTML=html;
     } else {
@@ -1461,26 +1462,26 @@ function renderLivePatientModal(p,sid){
     }
     return;
   }
-  let h=`<div data-modal-pid="${p.patient_id||openModalPid}">
-  <div class="modal-tick" style="margin-bottom:6px;font-family:'Lora',serif;font-style:italic;font-size:11px;color:var(--ink-muted)">Live Session: ${sid} \u00b7 Tick ${p.tick||'\u2014'}</div>
-  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px"><span class="chip modal-status-chip ${sch}" style="font-size:13px;padding:5px 14px">${st}</span>
+  let h=`<div data-modal-pid="${esc(p.patient_id||openModalPid)}">
+  <div class="modal-tick" style="margin-bottom:6px;font-family:'Lora',serif;font-style:italic;font-size:11px;color:var(--ink-muted)">Live Session: ${esc(sid)} \u00b7 Tick ${esc(p.tick||'\u2014')}</div>
+  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px"><span class="chip modal-status-chip ${sch}" style="font-size:13px;padding:5px 14px">${esc(st)}</span>
     ${p.confidence!=null?`<span class="chip ci_ modal-conf-chip">Conf ${((p.confidence||0)*100).toFixed(0)}%</span>`:''}
-    ${pr?`<span class="chip modal-risk-chip ${(pr.risk_score||0)>=.5?'cc_':'co_'}" style="font-size:13px;padding:5px 14px">${pr.risk_label||'\u2014'} \u00b7 ${((pr.risk_score||0)*100).toFixed(0)}%</span>`:''}</div>
+    ${pr?`<span class="chip modal-risk-chip ${(pr.risk_score||0)>=.5?'cc_':'co_'}" style="font-size:13px;padding:5px 14px">${esc(pr.risk_label||'\u2014')} \u00b7 ${((pr.risk_score||0)*100).toFixed(0)}%</span>`:''}</div>
   <div class="vc">${p.heart_rate!=null?`<div class="vchip"><span>Heart Rate</span><span data-vital="heart_rate">${(+p.heart_rate).toFixed(0)} bpm</span></div>`:''}${p.systolic_bp!=null?`<div class="vchip"><span>Systolic BP</span><span data-vital="systolic_bp">${(+p.systolic_bp).toFixed(0)} mmHg</span></div>`:''}${p.diastolic_bp!=null?`<div class="vchip"><span>Diastolic BP</span><span data-vital="diastolic_bp">${(+p.diastolic_bp).toFixed(0)} mmHg</span></div>`:''}${p.body_temp!=null?`<div class="vchip"><span>Temperature</span><span data-vital="body_temp">${(+p.body_temp).toFixed(1)} \u00b0C</span></div>`:''}${p.spo2!=null?`<div class="vchip"><span>SpO\u2082</span><span data-vital="spo2">${(+p.spo2).toFixed(1)}%</span></div>`:''}</div>`;
   if(att&&Object.keys(att).length>0){const sorted=Object.entries(att).sort((a,b)=>b[1]-a[1]).slice(0,4);const maxW=sorted[0]?sorted[0][1]:1;
     h+=`<div class="div"></div><div style="font-family:'Playfair Display',serif;font-size:14px;font-weight:800;color:var(--ink);margin-bottom:12px">Feature Importance</div>
     <div style="display:flex;flex-direction:column;gap:8px">${sorted.map(([k,v])=>{const pct=(v/maxW)*100;const col=attnColor(pct);
-      return`<div style="display:flex;align-items:center;gap:10px"><div style="width:90px;font-size:11px;font-weight:600;color:var(--ink-soft)">${FEAT_LABELS[k]||k}</div>
-        <div style="flex:1;height:10px;background:var(--cream);border-radius:5px;overflow:hidden"><div data-att="${k}" data-att-target="${pct}" style="height:100%;width:0%;background:${col};border-radius:5px;transition:width .45s cubic-bezier(.22,1,.36,1),background .35s ease"></div></div>
-        <div data-att-num="${k}" style="width:40px;text-align:right;font-size:11px;font-weight:700;color:${col}">${(v*100).toFixed(0)}%</div></div>`;}).join('')}</div>`;}
+      return`<div style="display:flex;align-items:center;gap:10px"><div style="width:90px;font-size:11px;font-weight:600;color:var(--ink-soft)">${esc(FEAT_LABELS[k]||k)}</div>
+        <div style="flex:1;height:10px;background:var(--cream);border-radius:5px;overflow:hidden"><div data-att="${esc(k)}" data-att-target="${pct}" style="height:100%;width:0%;background:${col};border-radius:5px;transition:width .45s cubic-bezier(.22,1,.36,1),background .35s ease"></div></div>
+        <div data-att-num="${esc(k)}" style="width:40px;text-align:right;font-size:11px;font-weight:700;color:${col}">${(v*100).toFixed(0)}%</div></div>`;}).join('')}</div>`;}
   if(pr){const sc=pr.risk_score||0;let fac=pr.top_factors||[];
     const rCol=riskColor(sc);
     h+=`<div class="div"></div><div style="font-family:'Playfair Display',serif;font-size:14px;font-weight:800;color:var(--ink);margin-bottom:12px">Rolling Risk Estimate</div>
     <div style="background:linear-gradient(135deg,var(--cream),white);border-radius:16px;padding:18px;border:1px solid rgba(0,0,0,.06)">
       <div style="display:flex;align-items:center;gap:16px;margin-bottom:12px"><div class="modal-risk-pct" style="font-family:'Playfair Display',serif;font-size:36px;font-weight:900;color:${rCol}">${(sc*100).toFixed(0)}%</div>
-      <div><div class="modal-risk-label" style="font-size:14px;font-weight:700;color:${rCol}">${pr.risk_label||'\u2014'}</div><div style="font-family:'Lora',serif;font-style:italic;font-size:11px;color:var(--ink-muted)">Model: ${pr.model||'Hearth Model'}</div></div>
+      <div><div class="modal-risk-label" style="font-size:14px;font-weight:700;color:${rCol}">${esc(pr.risk_label||'\u2014')}</div><div style="font-family:'Lora',serif;font-style:italic;font-size:11px;color:var(--ink-muted)">Model: ${esc(pr.model||'Hearth Model')}</div></div>
       <div style="flex:1"><div style="width:100%;height:8px;background:var(--cream-dark);border-radius:5px;overflow:hidden"><div class="modal-risk-fill" style="height:100%;width:${sc*100}%;background:${rCol};border-radius:5px;transition:width .35s ease"></div></div></div></div>
-      ${fac.length?`<div style="display:flex;flex-wrap:wrap;gap:6px">${fac.map(f=>`<span class="chip ci_">${_translateFactor(f)}</span>`).join('')}</div>`:''}</div>`;}
+      ${fac.length?`<div style="display:flex;flex-wrap:wrap;gap:6px">${fac.map(f=>`<span class="chip ci_">${esc(_translateFactor(f))}</span>`).join('')}</div>`:''}</div>`;}
   if(hist.length>2){
     _modalVitalsHist=hist;_modalVitalsRange='all';
     h+=`<div class="div"></div>
@@ -1495,7 +1496,7 @@ function renderLivePatientModal(p,sid){
     <div style="height:230px;background:var(--cream);border-radius:12px;padding:8px"><canvas id="patient-trend-chart"></canvas></div>`;}
   if(hist.length>1){h+=`<div class="div"></div><div style="font-family:'Playfair Display',serif;font-size:14px;font-weight:800;color:var(--ink);margin-bottom:12px">Status Timeline</div>
     <div class="modal-timeline" style="display:flex;gap:3px;overflow-x:auto;padding:4px 0">${hist.slice(-25).map(t=>{const tst=t.status||'Unknown';const bg=tst==='Critical'?'var(--rose)':tst==='Unhealthy'?'var(--amber)':'var(--teal)';
-      return`<div style="width:20px;height:20px;border-radius:4px;background:${bg};display:flex;align-items:center;justify-content:center;font-size:8px;font-weight:700;color:white" title="Tick ${t.tick}: ${tst}">${t.tick}</div>`;}).join('')}</div>`;}
+      return`<div style="width:20px;height:20px;border-radius:4px;background:${bg};display:flex;align-items:center;justify-content:center;font-size:8px;font-weight:700;color:white" title="Tick ${esc(t.tick)}: ${esc(tst)}">${esc(t.tick)}</div>`;}).join('')}</div>`;}
   h+='</div>';
   body.innerHTML=h;
   // animate bars
@@ -1591,23 +1592,23 @@ function renderModal(d){
   const cs=d.current_status||{};const pr=d.latest_prediction;const ctx=d.context_metrics||{};
   var st=cs.worst_status||cs.status;if(!st||st==='Unknown')st='Healthy';const sch=st==='Critical'?'cc_':st==='Unhealthy'?'cw_':st==='Healthy'?'co_':'cn_';
   const hr=cs.avg_heart_rate??cs.heart_rate;const sbp=cs.avg_systolic??cs.systolic_bp;const dbp=cs.avg_diastolic??cs.diastolic_bp;const tmp=cs.avg_temp??cs.body_temp;const spo=cs.avg_spo2??cs.spo2;
-  let h=`<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px"><span class="chip ${sch}" style="font-size:13px;padding:5px 14px">${st}</span>
+  let h=`<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px"><span class="chip ${sch}" style="font-size:13px;padding:5px 14px">${esc(st)}</span>
     ${cs.confidence!=null?`<span class="chip ci_">Conf ${((cs.confidence||0)*100).toFixed(0)}%</span>`:''}
-    ${pr?`<span class="chip ${(pr.risk_score||0)>=.5?'cc_':'co_'}" style="font-size:13px;padding:5px 14px">${pr.risk_label||'—'} · ${((pr.risk_score||0)*100).toFixed(0)}%</span>`:''}
-    ${cs.sim_date?`<span style="font-family:'Lora',serif;font-style:italic;font-size:11px;color:var(--ink-muted)">Last: ${cs.sim_date}</span>`:''}</div>
+    ${pr?`<span class="chip ${(pr.risk_score||0)>=.5?'cc_':'co_'}" style="font-size:13px;padding:5px 14px">${esc(pr.risk_label||'—')} · ${((pr.risk_score||0)*100).toFixed(0)}%</span>`:''}
+    ${cs.sim_date?`<span style="font-family:'Lora',serif;font-style:italic;font-size:11px;color:var(--ink-muted)">Last: ${esc(cs.sim_date)}</span>`:''}</div>
   <div class="vc">${hr!=null?`<div class="vchip"><span>Heart Rate</span>${(+hr).toFixed(0)} bpm</div>`:''}${sbp!=null?`<div class="vchip"><span>Systolic BP</span>${(+sbp).toFixed(0)} mmHg</div>`:''}${dbp!=null?`<div class="vchip"><span>Diastolic BP</span>${(+dbp).toFixed(0)} mmHg</div>`:''}${tmp!=null?`<div class="vchip"><span>Temperature</span>${(+tmp).toFixed(1)} °C</div>`:''}${spo!=null?`<div class="vchip"><span>SpO₂</span>${(+spo).toFixed(1)}%</div>`:''}</div>`;
   const CL={resting_high_hr_days:'High HR Days',low_spo2_days:'Low SpO₂ Days',fever_days:'Fever Days',spo2_temp_danger_days:'SpO₂+Temp Danger',critical_escalation:'Crit. Escalation',activity_decline:'Activity Decline',critical_ratio:'Critical Ratio',confidence_trend:'Conf. Trend'};
   const ck=Object.keys(ctx).filter(k=>ctx[k]!=null&&CL[k]);
   if(ck.length){h+='<div class="div"></div><div style="font-family:\'Playfair Display\',serif;font-size:13px;font-weight:700;color:var(--ink);margin-bottom:10px">Context Metrics</div><div class="ctx">';
-    ck.forEach(k=>{const v=ctx[k];const sv=v&&v.severity?'sv-'+v.severity[0]:'';h+=`<div class="cc2"><div class="lbl">${CL[k]}</div><div class="val ${sv}">${v&&v.value!=null?v.value:v}</div></div>`;});h+='</div>';}
+    ck.forEach(k=>{const v=ctx[k];const sv=v&&v.severity?'sv-'+esc(v.severity[0]):'';h+=`<div class="cc2"><div class="lbl">${esc(CL[k])}</div><div class="val ${sv}">${esc(v&&v.value!=null?v.value:v)}</div></div>`;});h+='</div>';}
   if(pr){const sc=pr.risk_score||0;const rCol=riskColor(sc);
     let fac=pr.top_factors||[];try{if(typeof fac==='string')fac=JSON.parse(fac);}catch{}
     h+=`<div class="div"></div><div style="font-family:'Playfair Display',serif;font-size:14px;font-weight:800;color:var(--ink);margin-bottom:12px">Rolling Risk Estimate</div>
     <div style="background:linear-gradient(135deg,var(--cream),white);border-radius:16px;padding:18px;border:1px solid rgba(0,0,0,.06)">
       <div style="display:flex;align-items:center;gap:16px;margin-bottom:12px"><div class="modal-risk-pct" style="font-family:'Playfair Display',serif;font-size:36px;font-weight:900;color:${rCol}">${(sc*100).toFixed(0)}%</div>
-      <div><div class="modal-risk-label" style="font-size:14px;font-weight:700;color:${rCol}">${pr.risk_label||'\u2014'}</div><div style="font-family:'Lora',serif;font-style:italic;font-size:11px;color:var(--ink-muted)">Model: ${pr.model||'Hearth Model'} · ${pr.sim_date||'stored'}</div></div>
+      <div><div class="modal-risk-label" style="font-size:14px;font-weight:700;color:${rCol}">${esc(pr.risk_label||'\u2014')}</div><div style="font-family:'Lora',serif;font-style:italic;font-size:11px;color:var(--ink-muted)">Model: ${esc(pr.model||'Hearth Model')} · ${esc(pr.sim_date||'stored')}</div></div>
       <div style="flex:1"><div style="width:100%;height:8px;background:var(--cream-dark);border-radius:5px;overflow:hidden"><div class="modal-risk-fill" style="height:100%;width:${sc*100}%;background:${rCol};border-radius:5px;transition:width .35s ease"></div></div></div></div>
-      ${fac.length?`<div style="display:flex;flex-wrap:wrap;gap:6px">${fac.map(f=>`<span class="chip ci_">${_translateFactor(f)}</span>`).join('')}</div>`:''}</div>`;}
+      ${fac.length?`<div style="display:flex;flex-wrap:wrap;gap:6px">${fac.map(f=>`<span class="chip ci_">${esc(_translateFactor(f))}</span>`).join('')}</div>`:''}</div>`;}
   const hist=d.history||[];
   if(hist.length>2){
     _modalVitalsHist=hist;_modalVitalsRange='all';
@@ -1623,7 +1624,7 @@ function renderModal(d){
     <div style="height:230px;background:var(--cream);border-radius:12px;padding:8px"><canvas id="patient-trend-chart"></canvas></div>`;}
   if(hist.length>1){h+=`<div class="div"></div><div style="font-family:'Playfair Display',serif;font-size:14px;font-weight:800;color:var(--ink);margin-bottom:12px">Status Timeline</div>
     <div class="modal-timeline" style="display:flex;gap:3px;overflow-x:auto;padding:4px 0">${hist.slice(-25).map(t=>{const tst=t.worst_status||t.status||'Unknown';const bg=tst==='Critical'?'var(--rose)':tst==='Unhealthy'?'var(--amber)':'var(--teal)';
-      return`<div style="width:20px;height:20px;border-radius:4px;background:${bg};display:flex;align-items:center;justify-content:center;font-size:8px;font-weight:700;color:white" title="${tst}: ${t.sim_date||''}">${t.sim_date?t.sim_date.slice(-2):''}</div>`;}).join('')}</div>`;}
+      return`<div style="width:20px;height:20px;border-radius:4px;background:${bg};display:flex;align-items:center;justify-content:center;font-size:8px;font-weight:700;color:white" title="${esc(tst)}: ${esc(t.sim_date||'')}">${esc(t.sim_date?String(t.sim_date).slice(-2):'')}</div>`;}).join('')}</div>`;}
   document.getElementById('m-body').innerHTML=h;
   if(hist.length>2)setTimeout(()=>_drawPatientTrendChart(hist),50);
 }
@@ -1703,9 +1704,26 @@ async function assignPatient(){
   catch(e){document.getElementById('assign-msg').style.color='var(--rose)';document.getElementById('assign-msg').textContent=e.message;}
 }
 
-// autocomplete dropdown
-function _acShow(inp,drop,html){
-  drop.innerHTML=html;
+// autocomplete dropdown (DOM-safe, no raw HTML interpolation)
+function _acBuildItem(text, q, isFocused, onPick){
+  const el=document.createElement('div');
+  el.className='ac-item'+(isFocused?' focused':'');
+  const idx=text.toLowerCase().indexOf(q.toLowerCase());
+  if(idx>=0&&q.length>0){
+    if(idx>0)el.appendChild(document.createTextNode(text.slice(0,idx)));
+    const mk=document.createElement('mark');
+    mk.textContent=text.slice(idx,idx+q.length);
+    el.appendChild(mk);
+    if(idx+q.length<text.length)el.appendChild(document.createTextNode(text.slice(idx+q.length)));
+  } else {
+    el.textContent=text;
+  }
+  el.addEventListener('mousedown',()=>onPick(text));
+  return el;
+}
+function _acShow(inp,drop,items){
+  drop.textContent='';
+  items.forEach(el=>drop.appendChild(el));
   const r=inp.getBoundingClientRect();
   const w=Math.max(r.width,180);
   drop.style.top=(r.bottom+4)+'px';
@@ -1725,7 +1743,7 @@ function _acPt(inp){
   if(!q||!PTS.length){_acHide('pt-ac');return;}
   const matches=PTS.map(p=>String(p.patient_id)).filter(id=>id.startsWith(q)).slice(0,10);
   if(!matches.length){_acHide('pt-ac');return;}
-  _acShow(inp,drop,matches.map((id,i)=>`<div class="ac-item${i===0?' focused':''}" onmousedown="_acPickPt('${id}')">${id.replace(q,'<mark>'+q+'</mark>')}</div>`).join(''));
+  _acShow(inp,drop,matches.map((id,i)=>_acBuildItem(id,q,i===0,_acPickPt)));
 }
 function _acPickPt(id){
   document.getElementById('g-search').value=id;
@@ -1737,7 +1755,7 @@ function _acPid(inp){
   if(!q||!PTS.length){_acHide('pid-ac');return;}
   const matches=PTS.map(p=>String(p.patient_id)).filter(id=>id.startsWith(q)).slice(0,10);
   if(!matches.length){_acHide('pid-ac');return;}
-  _acShow(inp,drop,matches.map((id,i)=>`<div class="ac-item${i===0?' focused':''}" onmousedown="_acPickPid('${id}')">${id.replace(q,'<mark>'+q+'</mark>')}</div>`).join(''));
+  _acShow(inp,drop,matches.map((id,i)=>_acBuildItem(id,q,i===0,_acPickPid)));
 }
 function _acPickPid(id){
   document.getElementById('assign-pid').value=id;
@@ -1748,7 +1766,7 @@ function _acGuser(inp){
   if(!q||!_gUsers.length){_acHide('guser-ac');return;}
   const matches=_gUsers.filter(u=>u.toLowerCase().includes(q.toLowerCase())).slice(0,10);
   if(!matches.length){_acHide('guser-ac');return;}
-  _acShow(inp,drop,matches.map((u,i)=>`<div class="ac-item${i===0?' focused':''}" onmousedown="_acPickGuser('${u.replace(/'/g,"\\'")}')">${u.replace(new RegExp('('+q.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+')','gi'),'<mark>$1</mark>')}</div>`).join(''));
+  _acShow(inp,drop,matches.map((u,i)=>_acBuildItem(u,q,i===0,_acPickGuser)));
 }
 function _acPickGuser(u){
   document.getElementById('assign-guser-txt').value=u;
