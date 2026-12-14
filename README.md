@@ -18,7 +18,7 @@ The overview counts how many patients fall into each status and averages their v
 
 ### 3. Decide who comes first
 
-After seven readings, each patient gets a rolling risk score. The **Risk Leaderboard** ranks the highest scores, and **Live Alerts** raises two kinds of warning:
+After seven simulated days, each patient gets a rolling risk score. The **Risk Leaderboard** ranks the highest scores, and **Live Alerts** raises two kinds of warning:
 
 - **Critical:** the patient has been Critical for three readings in a row, so a single spike does not raise an alert (shown with Stage-1 classification confidence as `% conf`).
 - **Predictive:** the Stage-2 risk model estimates a calibrated 48-hour crisis probability of at least 55% (shown as `% risk` alongside the top three driving factors).
