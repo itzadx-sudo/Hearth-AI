@@ -69,7 +69,7 @@ _VITALS = {
         "sbp_base":  (128, 160),
         "dbp_base":  (58, 82),
         "temp_base": (35.8, 36.9),
-        "spo2_base": (91, 95),
+        "spo2_base": (93, 96),
         "age_range": (78, 95),
         "unhealthy_prob": 0.150,
         "sbp_active_boost": (8, 18),
@@ -142,7 +142,7 @@ _ACTIVITY_WEIGHTS = {
 }
 
 
-def _healthy_reading(profile: str, base: dict, hour: int) -> dict:
+def _healthy_reading(profile: str, base: dict, hour: int, prodrome_sev: float = 0.0) -> dict:
     v   = _VITALS[profile]
     cir = _circadian_offset(hour)
     age = base.get("age", 75)
@@ -157,6 +157,10 @@ def _healthy_reading(profile: str, base: dict, hour: int) -> dict:
         activity_level = random.choices(
             range(6), weights=_ACTIVITY_WEIGHTS[profile], k=1
         )[0]
+        if prodrome_sev > 0.0 and activity_level > 1:
+            # patients moving toward a crisis naturally become less active before exertion boosts
+            if random.random() < 0.7 * prodrome_sev:
+                activity_level = 0
 
     is_active = activity_level >= 3
     mild_active = activity_level in (1, 2)
@@ -448,11 +452,7 @@ class PatientTrajectory:
         elif random.random() < min(0.65, v["unhealthy_prob"] + 0.30 * prodrome_sev):
             raw = _unhealthy_reading(self.profile, eff_base)
         else:
-            raw = _healthy_reading(self.profile, eff_base, hour)
-            if prodrome_sev > 0.0 and raw["activity"] > 1:
-                # patients moving toward a crisis naturally become less active
-                if random.random() < 0.7 * prodrome_sev:
-                    raw["activity"] = 0
+            raw = _healthy_reading(self.profile, eff_base, hour, prodrome_sev=prodrome_sev)
 
         return raw
 

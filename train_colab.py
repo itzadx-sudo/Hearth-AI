@@ -24,7 +24,7 @@ if ROOT_DIR not in sys.path:
 from config import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_EPOCHS,
-    MAX_READINGS_PER_HOUR,
+    DEFAULT_READINGS_PER_HOUR,
     RISK_MODEL_BATCH_SIZE,
     RISK_MODEL_EPOCHS,
     RISK_MODEL_LR,
@@ -60,7 +60,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument(
         "--readings-per-hour",
         type=int,
-        default=MAX_READINGS_PER_HOUR,
+        default=DEFAULT_READINGS_PER_HOUR,
         help="Sensor readings per patient per simulated hour (clamped to 1-24).",
     )
     parser.add_argument(

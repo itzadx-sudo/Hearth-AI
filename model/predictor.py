@@ -19,6 +19,7 @@ for _dir in (ROOT_DIR, BASE_DIR):
         sys.path.insert(0, _dir)
 
 from config import (
+    DEBOUNCE_THRESHOLD,
     LOOKAHEAD_DAYS,
     RISK_CONFIDENCE_THRESHOLD,
     RISK_LABEL_THRESHOLD,
@@ -60,7 +61,6 @@ RISK_FEATURE_NAMES: List[str] = [
     "max_systolic_slope",
     "spo2_min_slope",
     "critical_ratio",
-    "confidence_trend",
     "shock_index",
     "activity_adjusted_hr",
 ]
@@ -205,7 +205,11 @@ def engineer_features_from_window(window) -> Dict[str, float]:
         1 for s, t in zip(min_spo2, max_temp)
         if s is not None and t is not None and s < 93.0 and t > 37.8
     ))
-    features["critical_escalation"] = _slope(crit_cnt)
+    crit_rate = [
+        (c / r) if (c is not None and r is not None and r > 0.0) else 0.0
+        for c, r in zip(crit_cnt, total_r)
+    ]
+    features["critical_escalation"] = _slope(crit_rate)
     features["activity_decline"]    = _slope(act_ratio)
 
     mismatches = [
@@ -331,6 +335,39 @@ def _summarize_patient_chunk(df) -> Dict[int, List[dict]]:
     return per_patient
 
 
+def _fit_platt_calibration(
+    logits: np.ndarray, labels: np.ndarray, init_bias: float = 0.0
+) -> Tuple[float, float]:
+    """Fit monotonic Platt scaling (scale > 0, bias) minimizing validation BCE."""
+    if len(logits) < 10 or len(np.unique(labels)) < 2:
+        return 1.0, 0.0
+
+    logits_t = torch.tensor(logits, dtype=torch.float64)
+    labels_t = torch.tensor(labels, dtype=torch.float64)
+    log_scale = torch.zeros(1, dtype=torch.float64, requires_grad=True)
+    bias = torch.tensor([float(init_bias)], dtype=torch.float64, requires_grad=True)
+
+    loss_fn = nn.BCEWithLogitsLoss()
+    opt = torch.optim.LBFGS([log_scale, bias], lr=0.5, max_iter=100, line_search_fn="strong_wolfe")
+
+    def _closure():
+        opt.zero_grad()
+        scale = torch.exp(torch.clamp(log_scale, -4.0, 4.0))
+        loss = loss_fn(logits_t * scale + bias, labels_t)
+        loss.backward()
+        return loss
+
+    try:
+        opt.step(_closure)
+        scale_val = float(torch.exp(torch.clamp(log_scale.detach(), -4.0, 4.0)).item())
+        bias_val = float(bias.detach().item())
+        if math.isfinite(scale_val) and math.isfinite(bias_val) and scale_val > 0.0:
+            return scale_val, bias_val
+    except Exception:
+        pass
+    return 1.0, 0.0
+
+
 class PredictionEngine:
     def __init__(self, checkpoint_path: Optional[str] = None):
         self.checkpoint_path = checkpoint_path or RISK_CHECKPOINT_PATH
@@ -338,6 +375,8 @@ class PredictionEngine:
         self.risk_model: Optional[TabNet] = None
         self.scaler_mean: Optional[np.ndarray] = None
         self.scaler_std: Optional[np.ndarray] = None
+        self.calib_scale: float = 1.0
+        self.calib_bias: float = 0.0
         self.feature_names: List[str] = list(RISK_FEATURE_NAMES)
         self.metrics: dict = {}
         self._risk_ready: bool = False
@@ -395,10 +434,19 @@ class PredictionEngine:
                 _dummy = torch.zeros(1, input_dim, dtype=torch.float32, device=DEVICE)
                 model(_dummy, return_attention=True)
 
+            calib_scale = float(checkpoint.get("calib_scale", 1.0))
+            calib_bias = float(checkpoint.get("calib_bias", 0.0))
+            if not math.isfinite(calib_scale) or calib_scale <= 0.0:
+                calib_scale = 1.0
+            if not math.isfinite(calib_bias):
+                calib_bias = 0.0
+
             with self._lock:
                 self.risk_model    = model
                 self.scaler_mean   = mean_arr
                 self.scaler_std    = std_arr
+                self.calib_scale   = calib_scale
+                self.calib_bias    = calib_bias
                 self.feature_names = ckpt_features or list(RISK_FEATURE_NAMES)
                 self.metrics       = dict(checkpoint.get("metrics", {}))
                 self._risk_ready   = True
@@ -440,7 +488,8 @@ class PredictionEngine:
                     _, risk_logits, attention = self.risk_model(
                         x_tensor, return_attention=True
                     )
-                    risk_prob = float(torch.sigmoid(risk_logits.squeeze()).item())
+                    cal_logits = risk_logits.squeeze() * self.calib_scale + self.calib_bias
+                    risk_prob = float(torch.sigmoid(cal_logits).item())
 
             if attention is not None:
                 att_np = attention.squeeze(0).detach().cpu().numpy()
@@ -538,7 +587,8 @@ class PredictionEngine:
                 self.risk_model.eval()
                 with torch.no_grad():
                     _, risk_logits, attention = self.risk_model(x_tensor, return_attention=True)
-                    probs = torch.sigmoid(risk_logits.squeeze(-1)).detach().cpu().numpy()
+                    cal_logits = risk_logits.squeeze(-1) * self.calib_scale + self.calib_bias
+                    probs = torch.sigmoid(cal_logits).detach().cpu().numpy()
                     att_batch = attention.detach().cpu().numpy() if attention is not None else None
 
             probs = np.atleast_1d(probs)
@@ -599,7 +649,7 @@ class PredictionEngine:
                     label = 0.0
                     for j in range(i + 1, i + 1 + LOOKAHEAD_DAYS):
                         delta = (parsed_dates[j] - anchor_date).days
-                        if 0 < delta <= LOOKAHEAD_DAYS and days[j]["critical_count"] > 0:
+                        if 0 < delta <= LOOKAHEAD_DAYS and days[j]["critical_count"] >= DEBOUNCE_THRESHOLD:
                             label = 1.0
                             break
 
@@ -837,13 +887,13 @@ class PredictionEngine:
                     f"Val PR-AUC: {pr_auc:.4f} | Val ROC-AUC: {roc_auc:.4f}"
                 )
 
-        # Reload best checkpoint and compute full post-training evaluation
+        # Reload best checkpoint, fit Platt calibration on validation logits, and evaluate
         self.checkpoint_path = save_path
         if not self._load_risk_model(save_path) or self.risk_model is None:
             print("[ERROR] Stage-2 checkpoint could not be loaded for evaluation.")
             return None
 
-        eval_probs_list: List[np.ndarray] = []
+        eval_logits_list: List[np.ndarray] = []
         eval_labels_list: List[np.ndarray] = []
         att_sum = np.zeros(len(RISK_FEATURE_NAMES), dtype=np.float64)
         att_count = 0
@@ -854,16 +904,27 @@ class PredictionEngine:
                 _, risk_logits, att_batch = self.risk_model(
                     batch_x.to(DEVICE), return_attention=True
                 )
-                probs = torch.sigmoid(risk_logits.squeeze(-1)).cpu().numpy()
-                eval_probs_list.append(np.atleast_1d(probs))
+                logits_np = risk_logits.squeeze(-1).cpu().numpy()
+                eval_logits_list.append(np.atleast_1d(logits_np))
                 eval_labels_list.append(batch_y.numpy())
                 if att_batch is not None:
                     att_sum += att_batch.cpu().numpy().sum(axis=0)
                     att_count += att_batch.shape[0]
 
-        eval_probs  = np.concatenate(eval_probs_list)
+        eval_logits = np.concatenate(eval_logits_list).astype(np.float64)
         eval_labels = np.concatenate(eval_labels_list).astype(np.int64)
-        eval_preds  = (eval_probs >= RISK_LABEL_THRESHOLD).astype(np.int64)
+
+        init_bias = -math.log(max(1.0, pos_weight_val))
+        calib_scale, calib_bias = _fit_platt_calibration(
+            eval_logits, eval_labels.astype(np.float64), init_bias=init_bias
+        )
+        with self._lock:
+            self.calib_scale = calib_scale
+            self.calib_bias = calib_bias
+
+        cal_logits = np.clip(eval_logits * calib_scale + calib_bias, -50.0, 50.0)
+        eval_probs = 1.0 / (1.0 + np.exp(-cal_logits))
+        eval_preds = (eval_probs >= RISK_LABEL_THRESHOLD).astype(np.int64)
 
         has_both = len(np.unique(eval_labels)) > 1
         final_roc = float(roc_auc_score(eval_labels, eval_probs)) if has_both else 0.0
@@ -871,6 +932,9 @@ class PredictionEngine:
         prec = float(precision_score(eval_labels, eval_preds, zero_division=0))
         rec  = float(recall_score(eval_labels, eval_preds, zero_division=0))
         f1   = float(f1_score(eval_labels, eval_preds, zero_division=0))
+        brier = float(np.mean((eval_probs - eval_labels) ** 2))
+        val_pos_rate = float(eval_labels.mean())
+        mean_pred_prob = float(eval_probs.mean())
         cm   = confusion_matrix(eval_labels, eval_preds, labels=[0, 1])
 
         avg_att = (
@@ -884,22 +948,36 @@ class PredictionEngine:
 
         final_metrics = {
             **best_metrics,
-            "val_roc_auc": round(final_roc, 4),
-            "val_pr_auc":  round(final_pr, 4),
-            "precision":   round(prec, 4),
-            "recall":      round(rec, 4),
-            "f1":          round(f1, 4),
-            "threshold":   RISK_LABEL_THRESHOLD,
+            "val_roc_auc":    round(final_roc, 4),
+            "val_pr_auc":     round(final_pr, 4),
+            "precision":      round(prec, 4),
+            "recall":         round(rec, 4),
+            "f1":             round(f1, 4),
+            "brier_score":    round(brier, 4),
+            "val_pos_rate":   round(val_pos_rate, 4),
+            "mean_pred_prob": round(mean_pred_prob, 4),
+            "calib_scale":    round(calib_scale, 4),
+            "calib_bias":     round(calib_bias, 4),
+            "threshold":      RISK_LABEL_THRESHOLD,
         }
         self.metrics = final_metrics
+
+        # Persist fitted calibration parameters & final metrics into the best checkpoint
+        saved_ckpt = torch.load(save_path, map_location="cpu", weights_only=True)
+        saved_ckpt["calib_scale"] = float(calib_scale)
+        saved_ckpt["calib_bias"]  = float(calib_bias)
+        saved_ckpt["metrics"]     = final_metrics
+        torch.save(saved_ckpt, save_path)
 
         print("\n" + "=" * 62)
         print("  HEARTH AI — Stage-2 Risk TabNet Post-Training Evaluation")
         print("=" * 62)
-        print(f"  ROC-AUC:   {final_roc:.4f}")
-        print(f"  PR-AUC:    {final_pr:.4f}")
-        print(f"  Threshold: {RISK_LABEL_THRESHOLD:.2f}")
-        print(f"  Precision: {prec:.4f} | Recall: {rec:.4f} | F1: {f1:.4f}")
+        print(f"  ROC-AUC:     {final_roc:.4f}")
+        print(f"  PR-AUC:      {final_pr:.4f}")
+        print(f"  Calibration: scale={calib_scale:.4f}, bias={calib_bias:+.4f} | Brier={brier:.4f}")
+        print(f"  Prob Mean:   {mean_pred_prob:.4f} (actual val pos rate: {val_pos_rate:.4f})")
+        print(f"  Threshold:   {RISK_LABEL_THRESHOLD:.2f}")
+        print(f"  Precision:   {prec:.4f} | Recall: {rec:.4f} | F1: {f1:.4f}")
         print("\n  [Confusion Matrix  (rows=Actual, cols=Pred)]")
         print(f"               Pred LOW   Pred HIGH")
         print(f"    Actual LOW  {cm[0, 0]:>8,}   {cm[0, 1]:>9,}")

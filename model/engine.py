@@ -785,6 +785,7 @@ class TabNetEngine:
 
         print("\n[4/4] Training with Focal Loss...")
         best_recall = 0.0
+        best_crit_f2 = -1.0
 
         for epoch in range(epochs):
             self.model.train()
@@ -815,18 +816,31 @@ class TabNetEngine:
             ep_labels_arr = np.array(ep_labels)
             accuracy      = float((ep_preds_arr == ep_labels_arr).mean())
             critical_mask = ep_labels_arr == 2
-            critical_recall = float((ep_preds_arr[critical_mask] == 2).mean()) if critical_mask.sum() > 0 else 0.0
+            pred_crit_mask = ep_preds_arr == 2
+            tp_c = float((critical_mask & pred_crit_mask).sum())
+            critical_recall = tp_c / float(critical_mask.sum()) if critical_mask.sum() > 0 else 0.0
+            critical_prec   = tp_c / float(pred_crit_mask.sum()) if pred_crit_mask.sum() > 0 else 0.0
+            denom_f2 = 4.0 * critical_prec + critical_recall
+            crit_f2 = (5.0 * critical_prec * critical_recall / denom_f2) if denom_f2 > 0 else accuracy
             avg_loss      = total_loss / max(1, len(train_loader))
 
+            best_recall = float(max(best_recall, critical_recall))
+
             if (epoch + 1) % 5 == 0 or epoch == 0:
-                print(f"       Epoch {epoch+1:2d}/{epochs} | Loss: {avg_loss:.4f} | "
-                      f"Acc: {accuracy*100:.1f}% | Critical Recall: {critical_recall*100:.1f}%")
+                print(
+                    f"       Epoch {epoch+1:2d}/{epochs} | Loss: {avg_loss:.4f} | "
+                    f"Acc: {accuracy*100:.1f}% | Crit Rec: {critical_recall*100:.1f}% | "
+                    f"Crit Prec: {critical_prec*100:.1f}% | Crit F2: {crit_f2:.4f}"
+                )
 
-            if epoch == 0 or critical_recall > best_recall:
-                best_recall = float(max(best_recall, critical_recall))
-                self._save({"best_critical_recall": float(best_recall)})
+            if epoch == 0 or crit_f2 > best_crit_f2:
+                best_crit_f2 = float(crit_f2)
+                self._save({
+                    "best_critical_recall": float(critical_recall),
+                    "best_critical_f2":     float(best_crit_f2),
+                })
 
-            scheduler.step(critical_recall)
+            scheduler.step(crit_f2)
 
         self._load()
         if not self.is_ready or self.model is None:

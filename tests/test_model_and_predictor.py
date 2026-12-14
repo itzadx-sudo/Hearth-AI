@@ -10,6 +10,7 @@ from model.layers import GhostBatchNorm, TabNet
 from model.predictor import (
     RISK_FEATURE_NAMES,
     PredictionEngine,
+    _fit_platt_calibration,
     engineer_features_from_window,
     vectorize_window_features,
 )
@@ -85,6 +86,32 @@ class TestModelAndPredictor(unittest.TestCase):
             torch.save({"input_dim": 8, "output_dim": 3, "model_state_dict": {}}, bad_path)
             pred = PredictionEngine(checkpoint_path=bad_path)
             self.assertFalse(pred.is_risk_model_ready)
+
+    def test_critical_escalation_rate_invariance_and_platt_calibration(self):
+        self.assertNotIn("confidence_trend", RISK_FEATURE_NAMES)
+        w_12 = [
+            {"avg_heart_rate": 75, "avg_systolic": 120, "avg_diastolic": 78, "avg_temp": 36.7, "avg_spo2": 97,
+             "critical_count": i, "total_readings": 288}
+            for i in range(7)
+        ]
+        w_24 = [
+            {**r, "critical_count": r["critical_count"] * 2, "total_readings": r["total_readings"] * 2}
+            for r in w_12
+        ]
+        f12 = engineer_features_from_window(w_12)
+        f24 = engineer_features_from_window(w_24)
+        self.assertAlmostEqual(f12["critical_escalation"], f24["critical_escalation"], places=8)
+
+        rng = np.random.default_rng(7)
+        true_logits = rng.normal(-1.5, 1.5, size=2000)
+        true_probs = 1.0 / (1.0 + np.exp(-true_logits))
+        labels = (rng.random(2000) < true_probs).astype(np.float64)
+        # Simulate pos_weight shift + overconfidence (2x stretch + 1.8 bias)
+        distorted_logits = 2.0 * true_logits + 1.8
+        scale, bias = _fit_platt_calibration(distorted_logits, labels, init_bias=-1.5)
+        cal_probs = 1.0 / (1.0 + np.exp(-(distorted_logits * scale + bias)))
+        self.assertGreater(scale, 0.0)
+        self.assertAlmostEqual(float(cal_probs.mean()), float(labels.mean()), delta=0.02)
 
 
 if __name__ == "__main__":
