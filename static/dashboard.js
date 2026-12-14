@@ -304,6 +304,26 @@ function _alertKey(a, idx) {
   return String(a.id ?? `${a.patient_id}_${a.alert_type || a.type || ''}_${a.tick ?? a.timestamp ?? idx}`);
 }
 
+function _alertFactors(a) {
+  let raw = a && a.top_factors;
+  if (!raw && a && a.details) {
+    let det = a.details;
+    if (typeof det === 'string') { try { det = JSON.parse(det); } catch { det = null; } }
+    if (det && typeof det === 'object') raw = det.top_factors;
+  }
+  if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch { raw = []; } }
+  return Array.isArray(raw) ? raw : [];
+}
+
+function _alertScoreText(a, isCritical) {
+  let val = a ? a.confidence : null;
+  if (val == null && !isCritical && a) {
+    val = a.risk_score != null ? a.risk_score : (a.details && a.details.risk_score);
+  }
+  if (val == null) return '';
+  return ((+val || 0) * 100).toFixed(0) + (isCritical ? '% conf' : '% risk');
+}
+
 // Live alerts sidebar
 function drawAlertPrev(als) {
   const el = document.getElementById('alerts-prev');
@@ -339,11 +359,13 @@ function drawAlertPrev(als) {
   top7.forEach((a, idx) => {
     const key = _alertKey(a, idx);
     const c = (a.alert_type || a.type || '') === 'critical';
-    const conf = a.confidence != null ? ((a.confidence || 0) * 100).toFixed(0) + '% conf' : '';
-    const sig = `${a.patient_id}|${a.alert_type || a.type}|${a.sim_date || a.timestamp}|${conf}`;
+    const fac = _alertFactors(a);
+    const scoreTxt = _alertScoreText(a, c);
+    const sig = `${a.patient_id}|${a.alert_type || a.type}|${a.sim_date || a.timestamp}|${scoreTxt}|${fac.slice(0, 3).join(',')}`;
     const html = `<div class="alert-dot ${c ? 'cr' : 'pr'}"></div>
       <div style="flex:1"><div class="alert-title">Patient ${esc(a.patient_id)} — ${esc(_tc(a.alert_type || a.type || 'Alert'))}</div>
-      <div class="alert-meta">${esc(a.sim_date || a.timestamp || '')}${conf ? ' · ' + esc(conf) : ''}</div></div>
+      <div class="alert-meta">${esc(a.sim_date || a.timestamp || '')}${scoreTxt ? ' · ' + esc(scoreTxt) : ''}</div>
+      ${fac.length ? '<div class="alert-meta">' + fac.slice(0, 3).map(x => esc(_translateFactor(x))).join(' · ') + '</div>' : ''}</div>
       <span class="alert-chip ${c ? 'cc_' : 'cw_'}">${c ? 'Critical' : 'Predictive'}</span>`;
     const pidNum = Number(a.patient_id);
     if (existingMap[key]) {
@@ -934,12 +956,12 @@ function renderAlerts(als) {
   slice.forEach((a, idx) => {
     const key = _alertKey(a, idx);
     const c = (a.alert_type || a.type || '') === 'critical';
-    const fac = Array.isArray(a.top_factors) ? a.top_factors : [];
-    const conf = a.confidence != null ? ((a.confidence || 0) * 100).toFixed(0) + '%' : '';
-    const sig = `${a.patient_id}|${a.alert_type || a.type}|${a.sim_date || a.timestamp}|${conf}|${a.risk_label || ''}|${fac.slice(0, 3).join(',')}`;
+    const fac = _alertFactors(a);
+    const scoreTxt = _alertScoreText(a, c);
+    const sig = `${a.patient_id}|${a.alert_type || a.type}|${a.sim_date || a.timestamp}|${scoreTxt}|${a.risk_label || ''}|${fac.slice(0, 3).join(',')}`;
     const html = `<div class="alert-dot ${c ? 'cr' : 'pr'}"></div>
       <div style="flex:1"><div class="alert-title">Patient ${esc(a.patient_id)} — ${esc(_tc(a.alert_type || a.type || 'Alert'))}</div>
-      <div class="alert-meta">${esc(a.sim_date || a.timestamp || '—')}${conf ? ' · ' + esc(conf) + ' conf' : ''}${a.risk_label ? ' · ' + esc(_tc(a.risk_label)) : ''}</div>
+      <div class="alert-meta">${esc(a.sim_date || a.timestamp || '—')}${scoreTxt ? ' · ' + esc(scoreTxt) : ''}${a.risk_label ? ' · ' + esc(_tc(a.risk_label)) : ''}</div>
       ${fac.length ? '<div class="alert-meta">' + fac.slice(0, 3).map(x => esc(_translateFactor(x))).join(' · ') + '</div>' : ''}</div>
       <span class="alert-chip ${c ? 'cc_' : 'cw_'}">${esc(_tc(a.type || a.alert_type || '—'))}</span>`;
     const pidNum = Number(a.patient_id);
