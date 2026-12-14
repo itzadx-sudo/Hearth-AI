@@ -11,8 +11,10 @@ _datas = [
     (str(ROOT / 'hearth_tabnet.pth'), '.'),
     (str(ROOT / 'static'), 'static'),
 ]
-if (ROOT / 'hearth_risk_tabnet.pth').exists():
-    _datas.append((str(ROOT / 'hearth_risk_tabnet.pth'), '.'))
+for _risk_ckpt in (ROOT / 'hearth_risk_tabnet.pth', ROOT / 'trained_models' / 'hearth_risk_tabnet.pth'):
+    if _risk_ckpt.exists():
+        _datas.append((str(_risk_ckpt), '.'))
+        break
 
 a = Analysis(
     [str(ROOT / 'main.py')],
@@ -20,16 +22,17 @@ a = Analysis(
     binaries=[],
     datas=_datas,
     hiddenimports=[
-        'flask', 'torch', 'pandas', 'numpy', 'sklearn', 'sqlite3', 'pydantic',
+        'flask', 'torch', 'pandas', 'numpy', 'sklearn', 'sqlite3',
         'ui.gui', 'model.engine', 'model.layers', 'model.predictor',
-        'data.generator', 'data.logger', 'auth.db',
+        'data.generator', 'data.logger', 'data.sensor_store',
+        'data.results_store', 'data.live_store', 'auth.db',
         'server.ai_server', 'server.alert_engine', 'server.api',
         'server.device_adapter', 'iot.simulator',
     ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=['matplotlib', 'seaborn', 'tkinter'],
     noarchive=False,
     optimize=0,
 )
