@@ -11,7 +11,7 @@ train_colab.py           Colab/CLI trainer for Stage-1 and Stage-2 models (suppo
 ├── model/
 │   ├── layers.py        FocalLoss, GhostBatchNorm, GLUBlock, AttentiveTransformer, TabNet
 │   ├── engine.py        Stage-1 per-reading TabNet training, checkpointing, CPU ring buffer
-│   └── predictor.py     Stage-2 43-feature 7-day Risk TabNet + Stage-1 fallback
+│   └── predictor.py     Stage-2 42-feature Platt-calibrated 7-day Risk TabNet + Stage-1 fallback
 │
 ├── server/
 │   ├── ai_server.py     TCP server — receives IoT frames, runs batched inference & alerts
@@ -41,7 +41,7 @@ train_colab.py           Colab/CLI trainer for Stage-1 and Stage-2 models (suppo
 ├── hearth_landing.html  landing page
 ├── hearth_dashboard.html  dashboard markup
 ├── static/              logo asset, dashboard.css, and dashboard.js
-├── tests/               automated unittest/pytest suite
+├── tests/               automated unittest suite (19 tests)
 ├── hearth_tabnet.pth      Stage-1 model checkpoint (loaded from project root)
 ├── hearth_risk_tabnet.pth Stage-2 risk model checkpoint (loaded from project root)
 └── HearthAI.spec        PyInstaller specification

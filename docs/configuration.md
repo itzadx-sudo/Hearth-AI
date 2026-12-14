@@ -16,9 +16,13 @@ LOW_CONFIDENCE_THRESHOLD  = 0.55   # live Critical predictions below this become
 CRITICAL_CONF_THRESHOLD   = 0.55   # confidence floor for highlighting Critical patients
 RISK_LABEL_THRESHOLD      = 0.55   # model & dashboard threshold for HIGH RISK
 PREDICT_EVERY_N           = 1      # live risk inference cadence after WINDOW_DAYS ticks
-DEBOUNCE_THRESHOLD        = 3      # consecutive Critical readings per alert
+DEBOUNCE_THRESHOLD        = 3      # consecutive Critical readings per alert & Stage-2 positive day floor
 WINDOW_DAYS               = 7      # rolling lookback window for Stage-2 & fallback risk
-LOOKAHEAD_DAYS            = 2      # calendar-day Critical lookahead for training labels
+LOOKAHEAD_DAYS            = 2      # calendar-day sustained Critical lookahead for training labels
+EXERTION_BIAS_HR          = 15.0   # HR reduction applied when patient is active (activity >= 3)
+EXERTION_BIAS_SBP         = 15.0   # systolic BP reduction applied when patient is active
+CTX_CRIT_ESC_WARN         = 0.0    # daily critical-rate escalation slope (warning)
+CTX_CRIT_ESC_DANGER       = 0.01   # daily critical-rate escalation slope (danger)
 ```
 
 Both backend summaries and frontend highlights share `RISK_LABEL_THRESHOLD` (served via `/api/overview` and `/api/live`).
@@ -40,7 +44,7 @@ Both backend summaries and frontend highlights share `RISK_LABEL_THRESHOLD` (ser
 
 ## Runtime data
 
-`paths.py` lazily creates the persistent data directory and copies bundled files there only when no runtime copy exists:
+`paths.py` lazily creates the persistent data directory for runtime databases and user accounts:
 
 | Platform | Default data directory |
 | --- | --- |

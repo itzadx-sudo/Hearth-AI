@@ -26,8 +26,8 @@ The overview counts how many patients fall into each status and averages their v
 
 After seven readings, each patient gets a rolling risk score. The **Risk Leaderboard** ranks the highest scores, and **Live Alerts** raises two kinds of warning:
 
-- **Critical:** the patient has been Critical for three readings in a row, so a single spike does not raise an alert.
-- **Predictive:** the model rates the patient as high risk of becoming Critical in upcoming readings.
+- **Critical:** the patient has been Critical for three readings in a row, so a single spike does not raise an alert (shown with Stage-1 classification confidence as `% conf`).
+- **Predictive:** the Stage-2 risk model estimates a calibrated 48-hour crisis probability of at least 55% (shown as `% risk` alongside the top three driving factors).
 
 ![Hearth AI risk leaderboard and live alerts for simulated patients](./docs/images%20%26%20video/hearth-live-alerts.jpg)
 
@@ -77,7 +77,7 @@ The launcher asks for the patient count (default **50**), readings per simulated
 
 Use your chosen port if you changed it. Press **Ctrl+C** in the launcher terminal to stop.
 
-A model checkpoint is bundled. If the runtime checkpoint is missing, the launcher offers to generate data and train a model; see [Training](docs/training.md).
+Both Stage-1 (`hearth_tabnet.pth`) and calibrated Stage-2 (`hearth_risk_tabnet.pth`) checkpoints are committed in the project root and loaded directly from there. If a checkpoint is missing, the launcher offers to generate data and train the models; see [Training](docs/training.md).
 
 ### Signing in
 
@@ -108,4 +108,4 @@ If the model cannot load, the live server falls back to rule-based status scorin
 - [Architecture](docs/architecture.md): files, processes, storage writes, and TCP framing.
 - [Model](docs/model.md): features, model design, risk semantics, and fallback behavior.
 - [Training](docs/training.md): launcher training and standalone retraining commands.
-- [Configuration and runtime data](docs/configuration.md): defaults, environment variables, database locations, and checkpoint precedence.
+- [Configuration and runtime data](docs/configuration.md): defaults, environment variables, database locations, and checkpoint paths.
