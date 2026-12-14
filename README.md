@@ -4,12 +4,6 @@
 
 > Hearth AI is a demo that runs on synthetic data. It is not a medical device and should not be used for clinical decisions.
 
-## Watch the demo
-
-[![Watch the Hearth AI demo: the live dashboard with patient counts, vital signs, risk leaderboard, and alerts](./docs/images%20%26%20video/hearth-demo-poster.jpg)](./docs/images%20%26%20video/HearthAI%20DEMO.mp4)
-
-**[▶ Watch the full walkthrough](./docs/images%20%26%20video/HearthAI%20DEMO.mp4)** (under a minute, 1080p). It goes from starting the launcher in a terminal, through the landing page and sign-in, to the patient views, live monitor, alerts, and system controls. If GitHub does not play it in the browser, download the file from that page.
-
 ## From a reading to a decision
 
 ### 1. Readings arrive
