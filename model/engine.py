@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import os
 import threading
+from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 import pandas as pd
 import numpy as np
@@ -64,14 +65,15 @@ def normalize_vitals_tanaka(reading: dict) -> dict:
 
 
 class DeviceRingBuffer:
-    
+
     N_BASE_FEATURES = N_VITALS + 1
     IDX_HR   = 0
     IDX_SPO2 = 4
-    
-    def __init__(self, buffer_size: int = RING_BUFFER_SIZE):
+
+    def __init__(self, buffer_size: int = RING_BUFFER_SIZE, max_patients: int = 10_000):
         self.buffer_size = buffer_size
-        self._buffers: Dict[str, Tuple[torch.Tensor, int]] = {}
+        self.max_patients = max_patients
+        self._buffers: "OrderedDict[str, Tuple[np.ndarray, int]]" = OrderedDict()
         self._lock = threading.Lock()
         fallback_values = [
             _normalize(CLINICAL_MEDIANS[k], k) if k in VITAL_BOUNDS
@@ -79,47 +81,72 @@ class DeviceRingBuffer:
                   else float(CLINICAL_MEDIANS.get(k, 0.0)))
             for k in ["heart_rate", "systolic_bp", "diastolic_bp", "body_temp", "spo2", "activity"]
         ]
-        self._fallback = torch.tensor(fallback_values, dtype=torch.float32, device=DEVICE)
+        self._fallback_np = np.asarray(fallback_values, dtype=np.float32)
 
-    def _get_or_create_buffer(self, patient_id: str) -> Tuple[torch.Tensor, int]:
-        if patient_id not in self._buffers:
-            buffer = torch.full((self.buffer_size, self.N_BASE_FEATURES), float("nan"),
-                                dtype=torch.float32, device=DEVICE)
-            self._buffers[patient_id] = (buffer, 0)
-        return self._buffers[patient_id]
+    def _get_or_create_buffer(self, patient_id: str) -> Tuple[np.ndarray, int]:
+        if patient_id in self._buffers:
+            self._buffers.move_to_end(patient_id)
+            return self._buffers[patient_id]
+        if len(self._buffers) >= self.max_patients:
+            self._buffers.popitem(last=False)
+        buf = np.full((self.buffer_size, self.N_BASE_FEATURES), np.nan, dtype=np.float32)
+        self._buffers[patient_id] = (buf, 0)
+        return buf, 0
+
+    def _push_and_impute_np(self, patient_id: str, base_row: np.ndarray) -> np.ndarray:
+        buf, pos = self._get_or_create_buffer(patient_id)
+        buf[pos] = base_row
+        self._buffers[patient_id] = (buf, (pos + 1) % self.buffer_size)
+
+        med = self._fallback_np.copy()
+        valid_cols = ~np.isnan(buf).all(axis=0)
+        if valid_cols.any():
+            med[valid_cols] = np.nanmedian(buf[:, valid_cols], axis=0)
+
+        imputed_base = np.where(np.isnan(base_row), med, base_row)
+        # delta features: deviation from patient's recent baseline, scaled to match training
+        # VITAL_BOUNDS HR range 200 / 50.0 = 4.0; SpO2 range 50 / 10.0 = 5.0
+        delta_hr   = (imputed_base[self.IDX_HR]   - med[self.IDX_HR])   * 4.0
+        delta_spo2 = (imputed_base[self.IDX_SPO2] - med[self.IDX_SPO2]) * 5.0
+
+        out = np.empty(N_FEATURES, dtype=np.float32)
+        out[:self.N_BASE_FEATURES] = imputed_base
+        out[self.N_BASE_FEATURES]     = delta_hr
+        out[self.N_BASE_FEATURES + 1] = delta_spo2
+        return out
 
     def push_and_impute(self, patient_id: str, reading: torch.Tensor) -> torch.Tensor:
+        if isinstance(reading, torch.Tensor):
+            base_row = reading[:self.N_BASE_FEATURES].detach().cpu().numpy().astype(np.float32, copy=False)
+        else:
+            base_row = np.asarray(reading[:self.N_BASE_FEATURES], dtype=np.float32)
         with self._lock:
-            buffer, pos = self._get_or_create_buffer(patient_id)
-
-            # push new reading into circular buffer
-            base_reading = reading[:self.N_BASE_FEATURES]
-            buffer[pos] = base_reading
-            self._buffers[patient_id] = (buffer, (pos + 1) % self.buffer_size)
-
-            # fill NaN gaps with rolling median from this patient's history
-            medians = torch.nanmedian(buffer, dim=0).values
-            medians = torch.where(torch.isnan(medians), self._fallback, medians)
-
-            nan_mask = torch.isnan(base_reading)
-            imputed_base = torch.where(nan_mask, medians, base_reading)
-
-            # delta features: deviation from patient's recent baseline, normalized to match training
-            # training uses raw BPM delta / 50.0 and raw SpO2 delta / 10.0
-            # VITAL_BOUNDS for HR: [20, 220] → range 200; for SpO2: [50, 100] → range 50
-            # normalized delta × range gives approximate raw delta → divide by training scale
-            delta_hr   = (imputed_base[self.IDX_HR]   - medians[self.IDX_HR])   * 200.0 / 50.0
-            delta_spo2 = (imputed_base[self.IDX_SPO2] - medians[self.IDX_SPO2]) * 50.0  / 10.0
-            
-            return torch.cat([imputed_base, torch.tensor([delta_hr, delta_spo2], device=DEVICE)])
+            out = self._push_and_impute_np(patient_id, base_row)
+        return torch.from_numpy(out).to(DEVICE)
 
     def batch_impute(self, patient_id: str, readings: torch.Tensor) -> torch.Tensor:
-        return torch.stack([self.push_and_impute(patient_id, readings[i])
-                            for i in range(readings.size(0))])
-
-    def clear_patient(self, patient_id: str):
+        if isinstance(readings, torch.Tensor):
+            arr = readings[:, :self.N_BASE_FEATURES].detach().cpu().numpy().astype(np.float32, copy=False)
+        else:
+            arr = np.asarray(readings, dtype=np.float32)[:, :self.N_BASE_FEATURES]
+        out = np.empty((arr.shape[0], N_FEATURES), dtype=np.float32)
         with self._lock:
-            self._buffers.pop(patient_id, None)
+            for i in range(arr.shape[0]):
+                out[i] = self._push_and_impute_np(patient_id, arr[i])
+        return torch.from_numpy(out).to(DEVICE)
+
+    def impute_patients_batch(
+        self,
+        patient_reading_indices: Dict[str, List[int]],
+        X_np: np.ndarray,
+    ) -> torch.Tensor:
+        n = X_np.shape[0]
+        out = np.empty((n, N_FEATURES), dtype=np.float32)
+        with self._lock:
+            for pid, idxs in patient_reading_indices.items():
+                for global_i in idxs:
+                    out[global_i] = self._push_and_impute_np(pid, X_np[global_i])
+        return torch.from_numpy(out).to(DEVICE)
 
 
 
@@ -467,16 +494,7 @@ class TabNetEngine:
             except (TypeError, ValueError):
                 X_np[i, N_VITALS] = 0.0
 
-        X_raw = torch.tensor(X_np, dtype=torch.float32, device=DEVICE)
-
-        imputed_all = torch.zeros((n, N_FEATURES), dtype=torch.float32, device=DEVICE)
-        for pid, idxs in patient_reading_indices.items():
-            for global_i in idxs:
-                imputed_all[global_i] = self.ring_buffer.push_and_impute(
-                    pid, X_raw[global_i]
-                )
-
-        return imputed_all
+        return self.ring_buffer.impute_patients_batch(patient_reading_indices, X_np)
 
     # 7-day lookahead risk prediction
     def predict_risk(self, patient_id: str, window_rows: List[dict]) -> Optional[dict]:
@@ -494,13 +512,11 @@ class TabNetEngine:
                 mapped["body_temp"]    = mapped.pop("avg_temp", None)
                 mapped["spo2"]         = mapped.pop("avg_spo2", None)
                 mapped["activity"]     = mapped.pop("dominant_activity", 0)
-            # apply the same exertion bias used by real-time classification
-            mapped = normalize_vitals_tanaka(mapped)
             mapped_rows.append(mapped)
 
-        raw_tensors = torch.stack([reading_to_tensor(r) for r in mapped_rows])
-
-        imputed = self.ring_buffer.batch_impute(patient_id, raw_tensors)
+        raw_np = np.stack([reading_to_vec(r) for r in mapped_rows], axis=0)
+        tmp_buf = DeviceRingBuffer(buffer_size=len(mapped_rows))
+        imputed = tmp_buf.batch_impute(str(patient_id), raw_np)
 
         self.model.eval()
         with torch.no_grad():

@@ -15,17 +15,25 @@ def _path(filename):
 
 _app = "HearthAI"
 
-if platform.system() == "Windows":
-    DATA_DIR = os.path.join(os.getenv('APPDATA', os.path.expanduser("~")), _app)
-elif platform.system() == "Darwin":
-    DATA_DIR = os.path.join(os.path.expanduser("~"), "Library", "Application Support", _app)
-else:
-    DATA_DIR = os.path.join(os.path.expanduser("~"), f".{_app.lower()}")
+def _default_data_dir():
+    if platform.system() == "Windows":
+        return os.path.join(os.getenv('APPDATA', os.path.expanduser("~")), _app)
+    elif platform.system() == "Darwin":
+        return os.path.join(os.path.expanduser("~"), "Library", "Application Support", _app)
+    return os.path.join(os.path.expanduser("~"), f".{_app.lower()}")
 
-os.makedirs(DATA_DIR, exist_ok=True)
+
+DATA_DIR = os.environ.get("HEARTH_DATA_DIR") or _default_data_dir()
+
+
+def get_data_dir():
+    return os.environ.get("HEARTH_DATA_DIR") or DATA_DIR
+
 
 def _data_path(filename):
-    target = os.path.join(DATA_DIR, filename)
+    data_dir = get_data_dir()
+    os.makedirs(data_dir, exist_ok=True)
+    target = os.path.join(data_dir, filename)
     if not os.path.exists(target):
         bundled = _path(filename)
         if os.path.exists(bundled):
