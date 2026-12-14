@@ -6,7 +6,11 @@ import random
 import struct
 import sys
 from datetime import datetime, timedelta
-from typing import List, Optional
+from typing import List, Optional, Tuple
+
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        _s.reconfigure(encoding="utf-8", errors="replace")
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
@@ -105,46 +109,42 @@ class Patient:
         self.profile = self._traj.profile
         self.base = self._traj.base
 
-    def next_day_readings(self, sim_dt: datetime, readings_per_hour: int) -> List[dict]:
+    def next_day_readings(
+        self,
+        sim_dt: datetime,
+        readings_per_hour: int,
+        slot_timestamps: Optional[List[Tuple[int, str]]] = None,
+    ) -> List[dict]:
         """Generate all N = readings_per_hour * 24 readings for one simulated day."""
-        day_readings = self._traj.generate_day(sim_dt, readings_per_hour)
+        day_readings = self._traj.generate_day(
+            sim_dt, readings_per_hour, slot_timestamps=slot_timestamps
+        )
         for r in day_readings:
             r.pop("_status", None)
         return day_readings
-
-    def next_reading(self) -> dict:
-        """Single-reading helper (kept for compatibility)."""
-        now = datetime.now()
-        self._traj.begin_day(1)
-        raw = self._traj.sample_slot(now.hour, 0)
-        from data.generator import inject_sensor_dropout
-        dropped = inject_sensor_dropout(raw, self._traj.noise_rng)
-        return {
-            "patient_id":   self.patient_id,
-            "timestamp":    now.strftime("%Y-%m-%d %H:%M:%S"),
-            "heart_rate":   _nan_to_none(dropped["hr"]),
-            "systolic_bp":  dropped["sbp"],
-            "diastolic_bp": dropped["dbp"],
-            "body_temp":    _nan_to_none(dropped["temp"]),
-            "spo2":         _nan_to_none(dropped["spo2"]),
-            "activity":     dropped["activity"],
-        }
 
 
 async def broadcast_live(client: AsyncTCPClient, patients: List[Patient]):
     tick = 0
     sim_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     readings_per_day = READINGS_PER_HOUR * 24
+    interval = timedelta(minutes=60.0 / READINGS_PER_HOUR)
 
     while True:
         tick += 1
         start = asyncio.get_running_loop().time()
         sim_dt = sim_start + timedelta(days=tick - 1)
         sim_date = sim_dt.strftime("%Y-%m-%d")
+        slot_timestamps = [
+            ((sim_dt + slot * interval).hour, (sim_dt + slot * interval).strftime("%Y-%m-%d %H:%M:%S"))
+            for slot in range(readings_per_day)
+        ]
 
         readings = []
         for p in patients:
-            readings.extend(p.next_day_readings(sim_dt, READINGS_PER_HOUR))
+            readings.extend(
+                p.next_day_readings(sim_dt, READINGS_PER_HOUR, slot_timestamps=slot_timestamps)
+            )
 
         payload = {"sim_date": sim_date, "readings": readings}
         data_bytes = json.dumps(payload).encode("utf-8")
@@ -260,7 +260,7 @@ async def run_replay_mode():
     dates = get_dates_available()
     if not dates:
         print("[SIMULATOR] Error: No sensor data found in database.")
-        print("            Run data_generator.py to seed the database first.")
+        print("            Run: python -m data.generator")
         sys.exit(1)
 
     sim_start = os.environ.get("SIM_START_DATE")
