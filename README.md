@@ -68,7 +68,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-The launcher asks for the patient count (default **50**), tick interval (**2 seconds**), and dashboard port (**8050**). Press Enter to accept each default. It then starts the AI server, simulator, and dashboard, and opens the landing page.
+The launcher asks for the patient count (default **50**), readings per simulated hour (**12**), seconds per simulated day (**2.0**), and dashboard port (**8050**). Press Enter to accept each default. It then starts the AI server, simulator, and dashboard, and opens the landing page.
 
 | Page | Address |
 | --- | --- |
@@ -84,7 +84,7 @@ A model checkpoint is bundled. If the runtime checkpoint is missing, the launche
 - **Admin:** use the **Admin Mode** button for the demo account (`admin` / `adminpassword`). The server creates it at startup if needed.
 - **Guardian:** sign up, then ask an admin to assign patient IDs to your account. Display names can be edited in the dashboard.
 
-The demo password is public and the dashboard listens on all network interfaces, so run it only on a network you trust.
+The demo password is public; the dashboard binds to `127.0.0.1` by default (override via `HEARTH_DASHBOARD_HOST`), so only expose it on a network you trust.
 
 ## Under the hood
 
