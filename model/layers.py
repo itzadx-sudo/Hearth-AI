@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from constants import VITALS, N_FEATURES, NUM_CLASSES
+from constants import N_FEATURES, NUM_CLASSES
 
 
 # weighted focal loss — penalises easy Healthy samples, pushes harder on Critical
@@ -41,7 +41,10 @@ class GhostBatchNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.training and x.size(0) > self.virtual_batch_size:
-            chunks = x.split(self.virtual_batch_size)
+            chunks = list(x.split(self.virtual_batch_size))
+            if len(chunks) > 1 and chunks[-1].size(0) == 1:
+                last = chunks.pop()
+                chunks[-1] = torch.cat([chunks[-1], last], dim=0)
             return torch.cat([self.bn(chunk) for chunk in chunks], dim=0)
         return self.bn(x)
 
@@ -107,7 +110,6 @@ class TabNet(nn.Module):
         hidden_dim      = n_d + n_a
 
         self.initial_bn        = nn.BatchNorm1d(input_dim)
-        self.initial_embedding = nn.Linear(input_dim, hidden_dim)
         self.step_transformers = nn.ModuleList([
             FeatureTransformer(input_dim, hidden_dim, n_independent, virtual_batch_size)
             for _ in range(n_steps)
@@ -116,7 +118,7 @@ class TabNet(nn.Module):
             AttentiveTransformer(n_a, input_dim, virtual_batch_size)
             for _ in range(n_steps)
         ])
-        self.status_head = nn.Linear(n_d, output_dim)
+        self.status_head = nn.Linear(n_d, output_dim) if output_dim > 0 else None
         self.risk_head   = nn.Sequential(
             nn.Linear(n_d, 16),
             nn.ReLU(),
@@ -124,7 +126,7 @@ class TabNet(nn.Module):
         )
 
     def forward(self, x: torch.Tensor,
-                return_attention: bool = False) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+                return_attention: bool = False) -> Tuple[Optional[torch.Tensor], torch.Tensor, Optional[torch.Tensor]]:
         batch_size    = x.size(0)
         x_normalized  = self.initial_bn(x)
         prior_scales  = torch.ones(batch_size, self.input_dim, device=x.device)
@@ -142,17 +144,9 @@ class TabNet(nn.Module):
             current_input = mask * x_normalized
             attention_agg = attention_agg + mask
 
-        status_logits = self.status_head(output_agg)
+        status_logits = self.status_head(output_agg) if self.status_head is not None else None
         risk_logits   = self.risk_head(output_agg)
         if return_attention:
             attention_agg = attention_agg / max(1, self.n_steps)
             return status_logits, risk_logits, attention_agg
         return status_logits, risk_logits, None
-
-    def get_feature_importance(self, x: torch.Tensor) -> Dict[str, float]:
-        self.eval()
-        with torch.no_grad():
-            _, _, attention = self.forward(x, return_attention=True)
-            avg_attention = attention.mean(dim=0).cpu().numpy()
-        feature_names = VITALS + ["activity", "delta_hr", "delta_spo2"]
-        return {name: float(avg_attention[i]) for i, name in enumerate(feature_names)}

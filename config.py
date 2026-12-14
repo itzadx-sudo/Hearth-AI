@@ -5,7 +5,11 @@ SERVER_HOST         = "127.0.0.1"
 SERVER_PORT         = 65432
 DEVICE_ADAPTER_PORT = 65431
 DASHBOARD_PORT      = 8050
-MAX_MSG_BYTES       = 10 * 1024 * 1024   # 10 MB hard cap on incoming TCP frames
+MAX_MSG_BYTES       = 64 * 1024 * 1024   # 64 MB hard cap on incoming TCP frames
+
+# simulation defaults
+DEFAULT_READINGS_PER_HOUR = 12   # readings per patient per simulated hour (1-24)
+MAX_READINGS_PER_HOUR     = 24
 
 # inference
 PREDICT_EVERY_N          = 1     # run inference every N ticks
@@ -22,8 +26,8 @@ CTX_FEVER_WARN       = 1       # fever_days
 CTX_FEVER_DANGER     = 3
 CTX_DANGER_WARN      = 1       # spo2_temp_danger_days
 CTX_DANGER_DANGER    = 2
-CTX_CRIT_ESC_WARN    = 0.0     # critical_escalation slope
-CTX_CRIT_ESC_DANGER  = 0.5
+CTX_CRIT_ESC_WARN    = 0.0     # critical_escalation slope (rate per day)
+CTX_CRIT_ESC_DANGER  = 0.01
 CTX_ACT_DECLINE_WARN   = -0.05  # activity_decline
 CTX_ACT_DECLINE_DANGER = -0.10
 CTX_HR_MISMATCH_WARN   = 80    # hr_activity_mismatch
@@ -44,12 +48,6 @@ RING_BUFFER_SIZE = 10   # per-patient rolling window depth for NaN imputation
 MAX_ALERTS         = 100  # in-memory alert queue capacity
 DEBOUNCE_THRESHOLD = 3    # consecutive critical ticks required before firing alert
 
-# sudden-change detection (day-over-day deltas)
-HR_CHANGE_THRESHOLD     = 20
-SPO2_CHANGE_THRESHOLD   = 5
-TEMP_CHANGE_THRESHOLD   = 1.0
-SYS_BP_CHANGE_THRESHOLD = 25
-
 # 7-day risk predictor
 WINDOW_DAYS               = 7
 LOOKAHEAD_DAYS            = 2
@@ -60,3 +58,9 @@ DEFAULT_EPOCHS       = 30
 DEFAULT_BATCH_SIZE   = 2048
 DEFAULT_LR           = 0.02
 DEFAULT_WEIGHT_DECAY = 1e-5
+
+# stage-2 7-day risk model training defaults
+RISK_MODEL_EPOCHS       = 40
+RISK_MODEL_BATCH_SIZE   = 256
+RISK_MODEL_LR           = 0.005
+RISK_MODEL_WEIGHT_DECAY = 1e-4

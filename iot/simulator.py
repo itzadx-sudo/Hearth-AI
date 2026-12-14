@@ -5,17 +5,29 @@ import os
 import random
 import struct
 import sys
-from datetime import datetime
-from typing import List, Optional
+from datetime import datetime, timedelta
+from typing import List, Optional, Tuple
+
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        _s.reconfigure(encoding="utf-8", errors="replace")
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from config import SERVER_HOST as HOST, SERVER_PORT as PORT
-LIVE_MODE    = os.environ.get("HEARTH_LIVE_MODE", "0") == "1"
-N_PATIENTS   = int(os.environ.get("LIVE_N_PATIENTS", "50"))
-TICK_SECONDS = float(os.environ.get("LIVE_TICK_SECONDS", "2.0"))
+from config import (SERVER_HOST as HOST, SERVER_PORT as PORT,
+                    DEFAULT_READINGS_PER_HOUR, MAX_READINGS_PER_HOUR)
+LIVE_MODE         = os.environ.get("HEARTH_LIVE_MODE", "0") == "1"
+N_PATIENTS        = int(os.environ.get("LIVE_N_PATIENTS", "50"))
+TICK_SECONDS      = float(os.environ.get("LIVE_TICK_SECONDS", "2.0"))
+READINGS_PER_HOUR = max(
+    1,
+    min(
+        MAX_READINGS_PER_HOUR,
+        int(os.environ.get("LIVE_READINGS_PER_HOUR", str(DEFAULT_READINGS_PER_HOUR))),
+    ),
+)
 SECONDS_PER_DAY = 1.0  # replay speed: 1 real second = 1 sim day
 
 
@@ -91,62 +103,49 @@ def _nan_to_none(v):
 class Patient:
 
     def __init__(self, patient_id: int):
-        from data.generator import (
-            _VITALS, _PROFILE_WEIGHTS, _base_vitals,
-            _healthy_reading, _unhealthy_reading, _critical_reading,
-            inject_sensor_dropout,
-        )
-        self._VITALS = _VITALS
-        self._base_vitals = _base_vitals
-        self._healthy_reading = _healthy_reading
-        self._unhealthy_reading = _unhealthy_reading
-        self._critical_reading = _critical_reading
-        self._inject_sensor_dropout = inject_sensor_dropout
-
-        _PROFILES, _WEIGHTS = zip(*_PROFILE_WEIGHTS)
+        from data.generator import PatientTrajectory
         self.patient_id = patient_id
-        self.profile = random.choices(_PROFILES, weights=_WEIGHTS, k=1)[0]
-        self.base = self._base_vitals(self.profile)
-        self.noise_rng = random.Random(patient_id * 31337)  # deterministic per patient
-        self.crit_left = 0  # remaining ticks in a critical episode
+        self._traj = PatientTrajectory(patient_id=patient_id)
+        self.profile = self._traj.profile
+        self.base = self._traj.base
 
-    def next_reading(self) -> dict:
-        v = self._VITALS[self.profile]
-        hour = datetime.now().hour
-
-        if self.crit_left > 0:
-            raw = self._critical_reading(self.base)
-            self.crit_left -= 1
-        elif self.noise_rng.random() < v["critical_prob"]:
-            raw = self._critical_reading(self.base)
-            self.crit_left = self.noise_rng.randint(1, 3)
-        elif self.noise_rng.random() < v["unhealthy_prob"]:
-            raw = self._unhealthy_reading(self.profile, self.base)
-        else:
-            raw = self._healthy_reading(self.profile, self.base, hour)
-
-        raw = self._inject_sensor_dropout(raw, self.noise_rng)
-
-        return {
-            "patient_id":   self.patient_id,
-            "timestamp":    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "heart_rate":   _nan_to_none(raw["hr"]),
-            "systolic_bp":  raw["sbp"],
-            "diastolic_bp": raw["dbp"],
-            "body_temp":    _nan_to_none(raw["temp"]),
-            "spo2":         _nan_to_none(raw["spo2"]),
-            "activity":     raw["activity"],
-        }
+    def next_day_readings(
+        self,
+        sim_dt: datetime,
+        readings_per_hour: int,
+        slot_timestamps: Optional[List[Tuple[int, str]]] = None,
+    ) -> List[dict]:
+        """Generate all N = readings_per_hour * 24 readings for one simulated day."""
+        day_readings = self._traj.generate_day(
+            sim_dt, readings_per_hour, slot_timestamps=slot_timestamps
+        )
+        for r in day_readings:
+            r.pop("_status", None)
+        return day_readings
 
 
 async def broadcast_live(client: AsyncTCPClient, patients: List[Patient]):
     tick = 0
+    sim_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    readings_per_day = READINGS_PER_HOUR * 24
+    interval = timedelta(minutes=60.0 / READINGS_PER_HOUR)
+
     while True:
         tick += 1
         start = asyncio.get_running_loop().time()
-        sim_date = datetime.now().strftime("%Y-%m-%d")
+        sim_dt = sim_start + timedelta(days=tick - 1)
+        sim_date = sim_dt.strftime("%Y-%m-%d")
+        slot_timestamps = [
+            ((sim_dt + slot * interval).hour, (sim_dt + slot * interval).strftime("%Y-%m-%d %H:%M:%S"))
+            for slot in range(readings_per_day)
+        ]
 
-        readings = [p.next_reading() for p in patients]
+        readings = []
+        for p in patients:
+            readings.extend(
+                p.next_day_readings(sim_dt, READINGS_PER_HOUR, slot_timestamps=slot_timestamps)
+            )
+
         payload = {"sim_date": sim_date, "readings": readings}
         data_bytes = json.dumps(payload).encode("utf-8")
 
@@ -155,21 +154,19 @@ async def broadcast_live(client: AsyncTCPClient, patients: List[Patient]):
             if await client.reconnect():
                 success = await client.send_framed(data_bytes)
             if not success:
-                print(f"[LIVE] Tick {tick}: send failed — skipping")
+                print(f"[LIVE] Day {tick} ({sim_date}): send failed — skipping")
                 await asyncio.sleep(TICK_SECONDS)
                 continue
 
-        print(f"[TICK {tick:>4}] {datetime.now().strftime('%H:%M:%S')} | "
-              f"{len(readings)} patients | tick={TICK_SECONDS:.1f}s")
+        print(f"[DAY {tick:>4}] {sim_date} | "
+              f"{len(patients)} patients × {readings_per_day} rdgs/day "
+              f"({len(readings):,} total) | tick={TICK_SECONDS:.1f}s")
 
         elapsed = asyncio.get_running_loop().time() - start
         await asyncio.sleep(max(0.0, TICK_SECONDS - elapsed))
 
 
 async def run_live_mode():
-    from data.generator import _PROFILE_WEIGHTS
-    _PROFILES, _ = zip(*_PROFILE_WEIGHTS)
-
     print("=" * 60)
     print("   Hearth AI — Live Real-Time Simulator")
     print("=" * 60)
@@ -183,7 +180,8 @@ async def run_live_mode():
     for prof, count in sorted(profile_counts.items()):
         print(f"       {prof:<12} {count} patients")
 
-    print(f"\n[LIVE] Tick rate : {TICK_SECONDS:.1f}s per broadcast")
+    print(f"\n[LIVE] Reads/hr  : {READINGS_PER_HOUR} ({READINGS_PER_HOUR * 24} readings/patient/day)")
+    print(f"[LIVE] Tick rate : {TICK_SECONDS:.1f}s per simulated day")
     print(f"[LIVE] Target    : {HOST}:{PORT}")
     print()
 
@@ -207,18 +205,32 @@ async def run_live_mode():
 
 
 async def broadcast_replay(client: AsyncTCPClient, dates: List[str]):
-    from data.logger import get_last_reading_per_patient_for_date
+    from data.logger import get_readings_for_date
 
     total_days = len(dates)
     for index, sim_date in enumerate(dates):
         start_time = asyncio.get_running_loop().time()
 
-        readings = get_last_reading_per_patient_for_date(sim_date)
+        readings = get_readings_for_date(sim_date)
         if not readings:
             print(f"[DAY {index+1}/{total_days}] {sim_date} | No readings (skipped)")
             continue
 
-        payload = {"sim_date": sim_date, "readings": readings}
+        # convert float NaNs to None so JSON stays valid
+        clean_readings = []
+        for r in readings:
+            clean_readings.append({
+                "patient_id":   r["patient_id"],
+                "timestamp":    r["timestamp"],
+                "heart_rate":   _nan_to_none(r.get("heart_rate")),
+                "systolic_bp":  _nan_to_none(r.get("systolic_bp")),
+                "diastolic_bp": _nan_to_none(r.get("diastolic_bp")),
+                "body_temp":    _nan_to_none(r.get("body_temp")),
+                "spo2":         _nan_to_none(r.get("spo2")),
+                "activity":     r.get("activity"),
+            })
+
+        payload = {"sim_date": sim_date, "readings": clean_readings}
         data_bytes = json.dumps(payload).encode("utf-8")
 
         success = await client.send_framed(data_bytes)
@@ -229,8 +241,9 @@ async def broadcast_replay(client: AsyncTCPClient, dates: List[str]):
                 print(f"[SIMULATOR] Failed to send day {sim_date} after reconnect")
                 continue
 
+        n_pts = len({r["patient_id"] for r in clean_readings})
         print(f"[DAY {index+1}/{total_days}] {sim_date} | "
-              f"Sent {len(readings):,} patients (end-of-day snapshot)")
+              f"Sent {len(clean_readings):,} readings across {n_pts:,} patients")
 
         elapsed = asyncio.get_running_loop().time() - start_time
         await asyncio.sleep(max(0.0, SECONDS_PER_DAY - elapsed))
@@ -247,7 +260,7 @@ async def run_replay_mode():
     dates = get_dates_available()
     if not dates:
         print("[SIMULATOR] Error: No sensor data found in database.")
-        print("            Run data_generator.py to seed the database first.")
+        print("            Run: python -m data.generator")
         sys.exit(1)
 
     sim_start = os.environ.get("SIM_START_DATE")

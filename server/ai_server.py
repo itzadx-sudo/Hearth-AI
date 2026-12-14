@@ -1,39 +1,54 @@
 import asyncio
+from collections import Counter, OrderedDict, defaultdict, deque
+from datetime import datetime
 import json
+import logging
 import math
 import os
+import re
 import struct
 import sys
-
-if hasattr(sys.stdout, 'reconfigure'):
-    sys.stdout.reconfigure(encoding='utf-8')
-if hasattr(sys.stderr, 'reconfigure'):
-    sys.stderr.reconfigure(encoding='utf-8')
-
-from collections import defaultdict
-from datetime import datetime
+import time
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-import torch
-import torch.nn.functional as F
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from model.engine import (get_engine, TabNetEngine, LABEL_TO_IDX, IDX_TO_LABEL,
-                           DEVICE, _DEVICE_LABEL, VITALS, N_FEATURES,
-                           normalize_vitals_tanaka)
-from config import (SERVER_HOST as HOST, SERVER_PORT as PORT, MAX_MSG_BYTES,
-                    PREDICT_EVERY_N, EXERTION_BIAS_HR, EXERTION_BIAS_SBP,
-                    CRITICAL_CONF_THRESHOLD, LOW_CONFIDENCE_THRESHOLD)
+from config import (
+    CRITICAL_CONF_THRESHOLD,
+    EXERTION_BIAS_HR,
+    EXERTION_BIAS_SBP,
+    LOW_CONFIDENCE_THRESHOLD,
+    MAX_MSG_BYTES,
+    PREDICT_EVERY_N,
+    RISK_LABEL_THRESHOLD,
+    SERVER_HOST as HOST,
+    SERVER_PORT as PORT,
+    WINDOW_DAYS,
+)
+from constants import FEATURE_NAMES, IDX_TO_LABEL, LABEL_TO_IDX, coerce_activity
+from model.engine import DEVICE, TabNetEngine, _DEVICE_LABEL, get_engine
+from model.predictor import PredictionEngine
 from server import alert_engine
+from server.api import validate_sensor_reading
 
-LIVE_MODE = os.environ.get("HEARTH_LIVE_MODE") == "1"
+logger = logging.getLogger(__name__)
 
+LIVE_MODE = os.environ.get("HEARTH_LIVE_MODE", "0") == "1"
 if LIVE_MODE:
     from data import logger as live_db
+
+_MAX_CONNECTIONS = 64
+_READ_TIMEOUT_SECONDS = 30.0
+_MAX_WINDOW_PATIENTS = 10_000
 
 
 class Colors:
@@ -47,26 +62,23 @@ class Colors:
     CYAN    = "\033[96m"
 
     @classmethod
-    def status(cls, status: str) -> str:
-        if status == "Critical":   return cls.RED + cls.BOLD
-        if status == "Unhealthy":  return cls.YELLOW
-        return cls.GREEN
-
-    @classmethod
     def feature(cls, importance: float) -> str:
-        if importance > 0.25: return cls.RED
-        if importance > 0.15: return cls.YELLOW
+        if importance > 0.25:
+            return cls.RED
+        if importance > 0.15:
+            return cls.YELLOW
         return cls.CYAN
 
 
 class AsyncHearthServer:
     def __init__(self):
         self.engine: TabNetEngine = get_engine()
+        self.predictor: PredictionEngine = PredictionEngine()
         if self.engine.is_ready:
             print(f"{Colors.GREEN}[OK]{Colors.RESET} Model loaded")
         else:
             print(f"{Colors.YELLOW}[INFO]{Colors.RESET} Model not trained — using NEWS2 fallback")
-            print(f"       Train via: python tabnet_engine.py")
+            print("       Train via: python -m model.engine")
 
         print(f"{Colors.CYAN}[INFO]{Colors.RESET} Compute device: {_DEVICE_LABEL.get(DEVICE.type, DEVICE.type)}")
         print(f"{Colors.CYAN}[INFO]{Colors.RESET} Tanaka normalization: ΔHR={EXERTION_BIAS_HR}, ΔSBP={EXERTION_BIAS_SBP}")
@@ -75,17 +87,21 @@ class AsyncHearthServer:
             "total_readings": 0, "total_patients": 0,
             "critical_count": 0, "unhealthy_count": 0, "healthy_count": 0,
         }
-        self._tick       = 0
+        self._tick = 0
         self._session_id = datetime.now().strftime("%Y%m%d_%H%M%S") if LIVE_MODE else None
+        self._conn_sem = asyncio.Semaphore(_MAX_CONNECTIONS)
+        self._payload_lock = asyncio.Lock()
+        self._patient_windows: "OrderedDict[int, deque]" = OrderedDict()
+
         if LIVE_MODE:
             live_db.init_live_db()
             print(f"{Colors.CYAN}[LIVE]{Colors.RESET} Session ID : {self._session_id}")
             print(f"{Colors.CYAN}[LIVE]{Colors.RESET} Storage    : hearth_live.db")
-            print(f"{Colors.CYAN}[LIVE]{Colors.RESET} Predictions: every {PREDICT_EVERY_N} ticks (needs ≥3 ticks history)")
+            print(f"{Colors.CYAN}[LIVE]{Colors.RESET} Predictions: every {PREDICT_EVERY_N} ticks (needs ≥{WINDOW_DAYS} ticks history)")
 
     async def start(self):
         server = await asyncio.start_server(self._handle_client, HOST, PORT)
-        addr   = server.sockets[0].getsockname()
+        addr = server.sockets[0].getsockname()
         print(f"\n{Colors.GREEN}[OK]{Colors.RESET} Hearth AI Server listening on {addr[0]}:{addr[1]}")
         print(f"{Colors.BOLD}{'━' * 51}{Colors.RESET}\n")
         async with server:
@@ -93,119 +109,170 @@ class AsyncHearthServer:
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         addr = writer.get_extra_info("peername")
-        print(f"{Colors.CYAN}[CONN]{Colors.RESET} Client connected: {addr}")
-        try:
-            while True:
-                header  = await reader.readexactly(4)
-                msg_len = struct.unpack(">I", header)[0]
-                if msg_len > MAX_MSG_BYTES:
-                    print(f"{Colors.RED}[ERROR]{Colors.RESET} Frame too large ({msg_len:,} bytes) — dropping connection")
-                    break
-                raw     = await reader.readexactly(msg_len)
-                await self._process_payload(raw)
-        except asyncio.IncompleteReadError:
-            pass
-        except ConnectionResetError:
-            pass
-        except Exception as e:
-            print(f"{Colors.RED}[ERROR]{Colors.RESET} Client handler: {e}")
-            import traceback
-            traceback.print_exc()
-        finally:
-            writer.close()
-            await writer.wait_closed()
-            print(f"{Colors.CYAN}[DISC]{Colors.RESET} Client disconnected: {addr}")
+        async with self._conn_sem:
+            print(f"{Colors.CYAN}[CONN]{Colors.RESET} Client connected: {addr}")
+            try:
+                while True:
+                    header = await asyncio.wait_for(
+                        reader.readexactly(4), timeout=_READ_TIMEOUT_SECONDS
+                    )
+                    msg_len = struct.unpack(">I", header)[0]
+                    if msg_len == 0 or msg_len > MAX_MSG_BYTES:
+                        print(f"{Colors.RED}[ERROR]{Colors.RESET} Invalid frame size ({msg_len:,} bytes) — dropping connection")
+                        break
+                    raw = await asyncio.wait_for(
+                        reader.readexactly(msg_len), timeout=_READ_TIMEOUT_SECONDS
+                    )
+                    async with self._payload_lock:
+                        await asyncio.to_thread(self._process_payload_sync, raw)
+            except (asyncio.IncompleteReadError, ConnectionResetError):
+                pass
+            except asyncio.TimeoutError:
+                logger.warning("Client %s timed out after %.0fs", addr, _READ_TIMEOUT_SECONDS)
+            except Exception as e:
+                print(f"{Colors.RED}[ERROR]{Colors.RESET} Client handler: {e}")
+                logger.exception("Client handler error for %s", addr)
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+                print(f"{Colors.CYAN}[DISC]{Colors.RESET} Client disconnected: {addr}")
 
-    async def _process_payload(self, raw: bytes):
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError:
-            print(f"{Colors.RED}[ERROR]{Colors.RESET} Malformed JSON payload — skipping")
-            return
+    def _aggregate_patient_summaries(
+        self,
+        sim_date: str,
+        readings: List[dict],
+        patient_reading_indices: Dict[str, List[int]],
+        indices: np.ndarray,
+        confidences: np.ndarray,
+        attention: np.ndarray,
+        per_patient_low_conf: Dict[str, int],
+    ) -> Tuple[List[dict], Dict[str, int], List[dict]]:
+        crit_label_idx = LABEL_TO_IDX["Critical"]
+        unh_label_idx = LABEL_TO_IDX["Unhealthy"]
 
-        sim_date = payload.get("sim_date", "Unknown")
-        readings = payload.get("readings", [])
-        if not readings:
-            return
+        def _valid_floats(idxs: List[int], key: str) -> List[float]:
+            vals: List[float] = []
+            for i in idxs:
+                val = readings[i].get(key)
+                if val is not None and not math.isnan(val):
+                    vals.append(val)
+            return vals
 
-        start_time          = asyncio.get_event_loop().time()
-        normalized_readings = readings
-
-        feature_names = VITALS + ["activity", "delta_hr", "delta_spo2"]
-        n             = len(normalized_readings)
-
-        patient_reading_indices: Dict[str, List[int]] = defaultdict(list)
-        for i, r in enumerate(normalized_readings):
-            patient_reading_indices[str(r.get("patient_id", i))].append(i)
-
-        patient_last_idx: Dict[str, int] = {
-            pid: idxs[-1] for pid, idxs in patient_reading_indices.items()
-        }
-
-        # model path: batch inference on GPU, rule path: NEWS2 per-reading
-        if self.engine.is_ready and self.engine.model is not None:
-            X = self.engine.impute_all_patients(patient_reading_indices, normalized_readings)
-            self.engine.model.eval()
-            with torch.no_grad():
-                status_logits, _, att = self.engine.model(X, return_attention=True)
-                probs        = F.softmax(status_logits, dim=1)
-                _indices_t   = probs.argmax(dim=1)
-                _confs_t     = probs.gather(1, _indices_t.unsqueeze(1)).squeeze(1)
-
-            indices     = _indices_t.cpu().numpy()
-            confidences = _confs_t.cpu().numpy()
-            attention   = att.cpu().numpy() if att is not None else \
-                          np.full((n, N_FEATURES), 1.0 / N_FEATURES, dtype=np.float32)
-        else:
-            from model.engine import derive_severity
-            indices     = np.zeros(n, dtype=np.int64)
-            confidences = np.full(n, 0.80, dtype=np.float32)
-            attention   = np.full((n, N_FEATURES), 1.0 / N_FEATURES, dtype=np.float32)
-            for i, r in enumerate(normalized_readings):
-                indices[i] = LABEL_TO_IDX[derive_severity(r)]
-
+        patient_summaries: List[dict] = []
         patient_results = {"Healthy": 0, "Unhealthy": 0, "Critical": 0}
-        for pid, idx in patient_last_idx.items():
-            patient_results[IDX_TO_LABEL[int(indices[idx])]] += 1
+        critical_patients: List[dict] = []
 
-        high_attention_features = defaultdict(float)
-        for i in range(len(attention)):
-            for j, feat in enumerate(feature_names):
-                high_attention_features[feat] += attention[i, j]
+        for pid, idxs in patient_reading_indices.items():
+            total_readings = len(idxs)
+            idx_arr = np.asarray(idxs, dtype=np.int64)
+            pid_labels = indices[idx_arr]
+            pid_confs = confidences[idx_arr]
 
-        critical_patients = []
-        low_conf_downgraded = 0
-        for pid, idx in patient_last_idx.items():
-            predicted_label = IDX_TO_LABEL[int(indices[idx])]
-            conf = float(confidences[idx])
+            crit_mask = pid_labels == crit_label_idx
+            unh_mask = pid_labels == unh_label_idx
+            crit_idxs = idx_arr[crit_mask].tolist()
+            critical_count = int(crit_mask.sum())
+            unhealthy_count = int(unh_mask.sum())
+            low_confidence_count = per_patient_low_conf.get(pid, 0)
 
-            # downgrade low-confidence criticals
-            if predicted_label == "Critical" and conf < LOW_CONFIDENCE_THRESHOLD:
-                predicted_label = "Unhealthy"
-                indices[idx] = LABEL_TO_IDX["Unhealthy"]  # mutate so DB store is consistent
-                low_conf_downgraded += 1
-                print(f"    {Colors.YELLOW}[LOW-CONF]{Colors.RESET} Patient {pid}: "
-                      f"Critical→Unhealthy (conf={conf:.2f} < {LOW_CONFIDENCE_THRESHOLD})")
+            hr_vals = _valid_floats(idxs, "heart_rate")
+            sbp_vals = _valid_floats(idxs, "systolic_bp")
+            dbp_vals = _valid_floats(idxs, "diastolic_bp")
+            temp_vals = _valid_floats(idxs, "body_temp")
+            spo2_vals = _valid_floats(idxs, "spo2")
 
-            if predicted_label == "Critical" and conf >= CRITICAL_CONF_THRESHOLD:
+            act_vals = [coerce_activity(readings[i].get("activity", 0)) for i in idxs]
+            dominant_activity = Counter(act_vals).most_common(1)[0][0] if act_vals else 0
+            active_count = sum(1 for a in act_vals if a >= 3)
+            activity_ratio = round(active_count / total_readings, 4) if total_readings > 0 else 0.0
+
+            if critical_count > 0:
+                worst_status = "Critical"
+            elif unhealthy_count > 0:
+                worst_status = "Unhealthy"
+            else:
+                worst_status = "Healthy"
+
+            if critical_count > 0:
+                status = "Critical"
+            elif (total_readings == 1 and unhealthy_count > 0) or (
+                unhealthy_count >= 3 and (unhealthy_count / total_readings) >= 0.10
+            ):
+                status = "Unhealthy"
+            else:
+                status = "Healthy"
+
+            avg_confidence = round(float(pid_confs.mean()), 4)
+            if critical_count > 0:
+                crit_confs = confidences[crit_idxs]
+                best_pos = int(np.argmax(crit_confs))
+                confidence = round(float(crit_confs[best_pos]), 4)
+                rep_idx = crit_idxs[best_pos]
+                att_mean = attention[crit_idxs].mean(axis=0)
+            else:
+                confidence = avg_confidence
+                rep_idx = idxs[-1]
+                att_mean = attention[idx_arr].mean(axis=0)
+
+            att_dict = {feat: round(float(att_mean[j]), 4) for j, feat in enumerate(FEATURE_NAMES)}
+            rep_reading = readings[rep_idx]
+
+            summary = {
+                "patient_id":           int(pid),
+                "sim_date":             sim_date,
+                "heart_rate":           round(sum(hr_vals)   / len(hr_vals),   2) if hr_vals   else None,
+                "systolic_bp":          round(sum(sbp_vals)  / len(sbp_vals),  2) if sbp_vals  else None,
+                "diastolic_bp":         round(sum(dbp_vals)  / len(dbp_vals),  2) if dbp_vals  else None,
+                "body_temp":            round(sum(temp_vals) / len(temp_vals), 2) if temp_vals else None,
+                "spo2":                 round(sum(spo2_vals) / len(spo2_vals), 2) if spo2_vals else None,
+                "max_heart_rate":       round(max(hr_vals),   2) if hr_vals   else None,
+                "max_systolic":         round(max(sbp_vals),  2) if sbp_vals  else None,
+                "max_temp":             round(max(temp_vals), 2) if temp_vals else None,
+                "min_spo2":             round(min(spo2_vals), 2) if spo2_vals else None,
+                "activity":             dominant_activity,
+                "activity_ratio":       activity_ratio,
+                "critical_count":       critical_count,
+                "unhealthy_count":      unhealthy_count,
+                "total_readings":       total_readings,
+                "low_confidence_count": low_confidence_count,
+                "worst_status":         worst_status,
+                "status":               status,
+                "confidence":           confidence,
+                "avg_confidence":       avg_confidence,
+                "attention":            att_dict,
+                "input_used":           rep_reading,
+            }
+            patient_summaries.append(summary)
+            patient_results[status] += 1
+
+            if status == "Critical" and confidence >= CRITICAL_CONF_THRESHOLD:
                 critical_patients.append({
-                    "pid":  pid,
-                    "conf": conf,
-                    "attention": {feat: float(attention[idx, j]) for j, feat in enumerate(feature_names)},
-                    "vitals": readings[idx],
+                    "pid":            pid,
+                    "conf":           confidence,
+                    "critical_count": critical_count,
+                    "total_readings": total_readings,
+                    "attention":      att_dict,
+                    "vitals":         rep_reading,
                 })
 
-        inference_time = (asyncio.get_event_loop().time() - start_time) * 1000
+        return patient_summaries, patient_results, critical_patients
 
-        self._stats["total_readings"]  += len(readings)
-        self._stats["total_patients"]  += len(patient_last_idx)
-        self._stats["critical_count"]  += patient_results["Critical"]
-        self._stats["unhealthy_count"] += patient_results["Unhealthy"]
-        self._stats["healthy_count"]   += patient_results["Healthy"]
-
-        n_patients = len(patient_last_idx)
+    def _print_day_report(
+        self,
+        sim_date: str,
+        n_patients: int,
+        n_readings: int,
+        inference_time_ms: float,
+        patient_results: Dict[str, int],
+        critical_patients: List[dict],
+        low_conf_downgraded: int,
+        high_attention_features: Dict[str, float],
+    ):
         print(f"\n{Colors.BOLD}[DAY] {sim_date}{Colors.RESET} | "
-              f"{n_patients} patients | {len(readings)} readings | {inference_time:.1f}ms")
+              f"{n_patients} patients | {n_readings} readings | {inference_time_ms:.1f}ms")
         print(f"  {Colors.GREEN}* Healthy:{Colors.RESET}   {patient_results['Healthy']:>3} / {n_patients} patients")
         print(f"  {Colors.YELLOW}* Unhealthy:{Colors.RESET} {patient_results['Unhealthy']:>3} / {n_patients} patients")
         print(f"  {Colors.RED}* Critical:{Colors.RESET}  {patient_results['Critical']:>3} / {n_patients} patients")
@@ -214,130 +281,247 @@ class AsyncHearthServer:
             print(f"\n  {Colors.RED}{Colors.BOLD}⚠ CRITICAL PATIENTS (conf ≥ {CRITICAL_CONF_THRESHOLD}):{Colors.RESET}")
             for cp in critical_patients[:5]:
                 vitals = cp["vitals"]
-                att    = cp["attention"]
-                parts  = []
-                hr  = vitals.get("heart_rate")
+                att = cp["attention"]
+                parts = []
+                hr = vitals.get("heart_rate")
                 sbp = vitals.get("systolic_bp")
+                dbp = vitals.get("diastolic_bp")
                 spo = vitals.get("spo2")
                 tmp = vitals.get("body_temp")
-                if hr  is not None and not math.isnan(hr):  parts.append(f"HR:{hr:.0f}")
-                if sbp is not None: parts.append(f"BP:{sbp:.0f}/{vitals.get('diastolic_bp', 0):.0f}")
-                if spo is not None and not math.isnan(spo): parts.append(f"SpO2:{spo:.0f}")
-                if tmp is not None and not math.isnan(tmp): parts.append(f"T:{tmp:.1f}°C")
+                if hr is not None and not math.isnan(hr):
+                    parts.append(f"HR:{hr:.0f}")
+                if sbp is not None and not math.isnan(sbp):
+                    dbp_str = f"{dbp:.0f}" if dbp is not None and not math.isnan(dbp) else "?"
+                    parts.append(f"BP:{sbp:.0f}/{dbp_str}")
+                if spo is not None and not math.isnan(spo):
+                    parts.append(f"SpO2:{spo:.0f}")
+                if tmp is not None and not math.isnan(tmp):
+                    parts.append(f"T:{tmp:.1f}°C")
                 print(f"    {Colors.RED}-{Colors.RESET} Patient {cp['pid']} "
-                      f"(Conf: {cp['conf']:.2f}) | {' | '.join(parts) if parts else 'Vitals: N/A'}")
+                      f"(Conf: {cp['conf']:.2f}, Crit: {cp['critical_count']}/{cp['total_readings']}) | "
+                      f"{' | '.join(parts) if parts else 'Vitals: N/A'}")
                 if att:
                     top = sorted(att.items(), key=lambda x: -x[1])[:3]
                     print(f"      {Colors.CYAN}Attention:{Colors.RESET} {', '.join(f'{f}:{v:.2f}' for f, v in top)}")
             if len(critical_patients) > 5:
                 print(f"    {Colors.YELLOW}... and {len(critical_patients) - 5} more{Colors.RESET}")
-            if low_conf_downgraded > 0:
-                print(f"    {Colors.YELLOW}[LOW-CONF] {low_conf_downgraded} Critical prediction(s) "
-                      f"downgraded → Unhealthy (conf < {LOW_CONFIDENCE_THRESHOLD}){Colors.RESET}")
+        if low_conf_downgraded > 0:
+            print(f"    {Colors.YELLOW}[LOW-CONF] {low_conf_downgraded} Critical reading(s) "
+                  f"downgraded → Unhealthy (conf < {LOW_CONFIDENCE_THRESHOLD}){Colors.RESET}")
 
-        if high_attention_features and len(readings) > 10:
+        if high_attention_features and n_readings > 10:
             print(f"\n  {Colors.CYAN}Feature Importance (Day Aggregate):{Colors.RESET}")
             total_att = sum(high_attention_features.values())
             if total_att > 0:
-                norm_att  = {k: v / total_att for k, v in high_attention_features.items()}
+                norm_att = {k: v / total_att for k, v in high_attention_features.items()}
                 top_feats = sorted(norm_att.items(), key=lambda x: -x[1])[:4]
                 for feat, importance in top_feats:
-                    bar   = "█" * int(importance * 20) + "░" * (20 - int(importance * 20))
+                    bar = "█" * int(importance * 20) + "░" * (20 - int(importance * 20))
                     color = Colors.feature(importance)
                     print(f"    {color}{feat:<12}{Colors.RESET} {bar} {importance:.3f}")
         print()
 
+    def _process_payload_sync(self, raw: bytes):
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            print(f"{Colors.RED}[ERROR]{Colors.RESET} Malformed JSON payload — skipping")
+            return
+        if not isinstance(payload, dict):
+            return
+
+        raw_sim_date = payload.get("sim_date", "Unknown")
+        sim_date = (
+            raw_sim_date
+            if isinstance(raw_sim_date, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_sim_date)
+            else "Unknown"
+        )
+        raw_readings = payload.get("readings", [])
+        if not isinstance(raw_readings, list) or not raw_readings:
+            return
+
+        readings: List[dict] = []
+        for r in raw_readings:
+            try:
+                readings.append(validate_sensor_reading(r))
+            except ValueError:
+                continue
+        if not readings:
+            return
+
+        start_time = time.perf_counter()
+
+        patient_reading_indices: Dict[str, List[int]] = defaultdict(list)
+        for i, r in enumerate(readings):
+            patient_reading_indices[str(r["patient_id"])].append(i)
+
+        indices, confidences, attention = self.engine.classify_patient_readings(
+            patient_reading_indices, readings
+        )
+
+        # Vectorized < LOW_CONFIDENCE_THRESHOLD downgrade (Critical → Unhealthy)
+        crit_label_idx = LABEL_TO_IDX["Critical"]
+        unh_label_idx = LABEL_TO_IDX["Unhealthy"]
+        low_mask = (indices == crit_label_idx) & (confidences < LOW_CONFIDENCE_THRESHOLD)
+        low_conf_downgraded = int(low_mask.sum())
+        per_patient_low_conf: Dict[str, int] = defaultdict(int)
+        if low_conf_downgraded > 0:
+            indices[low_mask] = unh_label_idx
+            for i in np.flatnonzero(low_mask):
+                per_patient_low_conf[str(readings[int(i)]["patient_id"])] += 1
+            for pid, cnt in per_patient_low_conf.items():
+                print(f"    {Colors.YELLOW}[LOW-CONF]{Colors.RESET} Patient {pid}: "
+                      f"{cnt} Critical→Unhealthy reading(s) (conf < {LOW_CONFIDENCE_THRESHOLD})")
+
+        patient_summaries, patient_results, critical_patients = self._aggregate_patient_summaries(
+            sim_date, readings, patient_reading_indices,
+            indices, confidences, attention, per_patient_low_conf,
+        )
+
+        col_sums = attention.sum(axis=0)
+        high_attention_features = {
+            feat: float(col_sums[j]) for j, feat in enumerate(FEATURE_NAMES)
+        }
+        inference_time = (time.perf_counter() - start_time) * 1000.0
+
+        n_patients = len(patient_summaries)
+        self._stats["total_readings"]  += len(readings)
+        self._stats["total_patients"]  += n_patients
+        self._stats["critical_count"]  += patient_results["Critical"]
+        self._stats["unhealthy_count"] += patient_results["Unhealthy"]
+        self._stats["healthy_count"]   += patient_results["Healthy"]
+
+        self._print_day_report(
+            sim_date, n_patients, len(readings), inference_time,
+            patient_results, critical_patients, low_conf_downgraded,
+            high_attention_features,
+        )
+
         if LIVE_MODE:
             self._tick += 1
-            tick_time   = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            await self._handle_live_mode(tick_time, readings, patient_last_idx, indices, confidences, attention, feature_names)
+            tick_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._handle_live_mode_sync(
+                tick_time, readings, patient_reading_indices,
+                patient_summaries, indices, confidences,
+            )
 
+    def _update_patient_window(self, pid: int, summary: dict):
+        if pid in self._patient_windows:
+            self._patient_windows.move_to_end(pid)
+            win = self._patient_windows[pid]
+        else:
+            if len(self._patient_windows) >= _MAX_WINDOW_PATIENTS:
+                self._patient_windows.popitem(last=False)
+            win = deque(maxlen=WINDOW_DAYS)
+            self._patient_windows[pid] = win
+        win.append(live_db.normalize_summary_row(summary))
 
-    async def _handle_live_mode(self, tick_time: str, readings: list,
-                          patient_last_idx: Dict[str, int],
-                          indices, confidences, attention, feature_names):
-        # store tick + maybe predict
-        tick_results = []
-        for pid, idx in patient_last_idx.items():
-            r = readings[idx]
-            att_dict = {feat: round(float(attention[idx, j]), 4)
-                        for j, feat in enumerate(feature_names)}
-            tick_results.append({
-                "patient_id":   int(pid),
-                "input_used":   r,
-                "status":       IDX_TO_LABEL[int(indices[idx])],
-                "confidence":   float(confidences[idx]),
-                "heart_rate":   r.get("heart_rate"),
-                "systolic_bp":  r.get("systolic_bp"),
-                "diastolic_bp": r.get("diastolic_bp"),
-                "body_temp":    r.get("body_temp"),
-                "spo2":         r.get("spo2"),
-                "activity":     r.get("activity"),
-                "attention":    att_dict,
-            })
-
+    def _handle_live_mode_sync(
+        self,
+        tick_time: str,
+        readings: List[dict],
+        patient_reading_indices: Dict[str, List[int]],
+        tick_results: List[dict],
+        indices: np.ndarray,
+        confidences: np.ndarray,
+    ):
         live_db.store_tick_results(
             self._session_id, self._tick, tick_time, tick_results
         )
-        for result in tick_results:
-            await alert_engine.check_and_alert(
-                result["patient_id"], result,
-                session_id=self._session_id, tick=self._tick, tick_time=tick_time,
-            )
 
-        # need at least 7 ticks of history before predictions make sense
-        if self._tick >= 7 and self._tick % PREDICT_EVERY_N == 0:
-            patient_ids = list(patient_last_idx.keys())
-            await self._compute_live_predictions(tick_time, patient_ids)
+        # Update in-memory rolling windows and prepare per-patient alert inputs
+        summary_by_pid = {int(s["patient_id"]): s for s in tick_results}
+        alert_batch = []
+        for pid_str, idxs in patient_reading_indices.items():
+            pid = int(pid_str)
+            summary = summary_by_pid.get(pid)
+            if summary is not None:
+                self._update_patient_window(pid, summary)
+            # Fast path: patients with zero Critical readings only need streak reset
+            if summary is not None and summary.get("critical_count", 0) == 0:
+                alert_batch.append((pid, ()))
+            else:
+                per_reading_results = [
+                    {
+                        "status":     IDX_TO_LABEL[int(indices[i])],
+                        "confidence": float(confidences[i]),
+                        "input_used": readings[i],
+                    }
+                    for i in idxs
+                ]
+                alert_batch.append((pid, per_reading_results))
 
-    async def _compute_live_predictions(self, tick_time: str, patient_ids: list):
-        high_risk  = []
-        n_assessed = 0
+        alert_engine.evaluate_readings_batch(
+            alert_batch,
+            session_id=self._session_id,
+            tick=self._tick,
+            tick_time=tick_time,
+        )
 
+        if self._tick >= WINDOW_DAYS and self._tick % PREDICT_EVERY_N == 0:
+            patient_ids = [int(s["patient_id"]) for s in tick_results]
+            self._compute_live_predictions_sync(tick_time, patient_ids)
+
+    def _compute_live_predictions_sync(self, tick_time: str, patient_ids: List[int]):
+        windows_to_score: List[Tuple[int, List[dict]]] = []
         for pid in patient_ids:
-            window = live_db.get_patient_window(
-                self._session_id, int(pid), limit=7
-            )
-            if len(window) < 7:
-                continue
+            win = self._patient_windows.get(pid)
+            if win is not None and len(win) >= WINDOW_DAYS:
+                windows_to_score.append((pid, list(win)))
 
-            result = self.engine.predict_risk(str(pid), window)
-            if result is None:
-                continue
+        if not windows_to_score:
+            return
+
+        batch_preds = self.predictor.run_predictions_batch(windows_to_score)
+        if not batch_preds:
+            return
+
+        high_risk = []
+        to_store: List[Tuple[int, dict]] = []
+        model_name: Optional[str] = None
+
+        for pid, result in batch_preds.items():
+            if model_name is None and result.get("model"):
+                model_name = result.get("model")
 
             risk_score = result.get("risk_score", 0.0)
             conf = max(risk_score, 1.0 - risk_score)
             if result.get("risk_label") == "HIGH RISK" and conf < LOW_CONFIDENCE_THRESHOLD:
-                # downgrade both label AND score so they stay consistent
                 result["risk_label"] = "LOW RISK"
                 result["risk_score"] = round(min(risk_score, LOW_CONFIDENCE_THRESHOLD - 0.01), 4)
                 print(f"    {Colors.YELLOW}[LOW-CONF]{Colors.RESET} Patient {pid}: "
                       f"HIGH RISK→LOW RISK (conf={conf:.2f} < {LOW_CONFIDENCE_THRESHOLD})")
 
-            live_db.store_live_prediction(
-                self._session_id, self._tick, tick_time, int(pid), result
-            )
-            await alert_engine.add_predictive_alert(
-                int(pid), result, session_id=self._session_id, tick=self._tick, tick_time=tick_time,
-            )
-            n_assessed += 1
-            if result.get("risk_score", 0) >= 0.5:
+            to_store.append((pid, result))
+            if result.get("risk_label") == "HIGH RISK":
                 high_risk.append((pid, result))
 
-        self._print_prediction_summary(n_assessed, high_risk)
+        live_db.store_live_predictions(
+            self._session_id, self._tick, tick_time, to_store
+        )
+        alert_engine.record_predictive_alerts_batch(
+            to_store,
+            session_id=self._session_id,
+            tick=self._tick,
+            tick_time=tick_time,
+        )
+        self._print_prediction_summary(len(to_store), high_risk, model_name=model_name)
 
-    def _print_prediction_summary(self, n_assessed: int, high_risk: list):
+    def _print_prediction_summary(
+        self, n_assessed: int, high_risk: list, model_name: Optional[str] = None
+    ):
         if n_assessed == 0:
             return
-        print(f"  {Colors.MAGENTA}{Colors.BOLD}> 7-TICK PREDICTIONS  "
-              f"(tick {self._tick}){Colors.RESET}")
+        model_tag = f" | {model_name}" if model_name else ""
+        print(f"  {Colors.MAGENTA}{Colors.BOLD}> 7-DAY RISK PREDICTIONS  "
+              f"(tick {self._tick}{model_tag}){Colors.RESET}")
         print(f"    {Colors.CYAN}Assessed : {n_assessed} patients{Colors.RESET}")
         if high_risk:
             print(f"    {Colors.RED}HIGH RISK: {len(high_risk)} patient(s){Colors.RESET}")
             for pid, result in high_risk[:5]:
-                score   = result.get("risk_score", 0)
+                score = result.get("risk_score", 0)
                 factors = result.get("top_factors", [])
-                fstr    = ", ".join(factors[:3]) if factors else "—"
+                fstr = ", ".join(factors[:3]) if factors else "—"
                 print(f"      {Colors.RED}-{Colors.RESET} Patient {pid:<6} "
                       f"score={score:.3f}  [{fstr}]")
             if len(high_risk) > 5:
@@ -357,28 +541,26 @@ class AsyncHearthServer:
         if LIVE_MODE and self._session_id:
             try:
                 summary = live_db.get_session_summary(self._session_id)
-                preds   = live_db.get_latest_predictions(self._session_id)
-                high_r  = [p for p in preds if p.get("risk_score", 0) >= 0.5]
-                print(f"\n  {Colors.MAGENTA}LIVE SESSION  ({self._session_id}){Colors.RESET}")
-                print(f"  Ticks recorded  : {summary['total_ticks']}")
-                print(f"  Patients tracked: {summary['total_patients']}")
-                print(f"  Predictions     : {len(preds)}")
-                print(f"  {Colors.RED}HIGH RISK at exit: {len(high_r)}{Colors.RESET}")
-                print(f"  {Colors.CYAN}Saved to: hearth_live.db{Colors.RESET}")
+                preds = live_db.get_latest_predictions(self._session_id)
+                hr_cnt = sum(
+                    1 for p in preds
+                    if p.get("risk_label") == "HIGH RISK"
+                    or (p.get("risk_score") or 0) >= RISK_LABEL_THRESHOLD
+                )
+                print(f"  {Colors.CYAN}Live Session:{Colors.RESET}   {self._session_id}")
+                print(f"  {Colors.CYAN}Total Ticks:{Colors.RESET}    {summary.get('total_ticks', 0)}")
+                print(f"  {Colors.MAGENTA}High Risk:{Colors.RESET}      {hr_cnt} / {len(preds)} predicted")
             except Exception:
                 pass
-        print(f"{Colors.BOLD}{'━' * 51}{Colors.RESET}")
+        print(f"{Colors.BOLD}{'━' * 51}{Colors.RESET}\n")
 
 
 async def main():
-    print(f"\n{Colors.BOLD}{'=' * 60}{Colors.RESET}")
-    print(f"{Colors.BOLD}   Hearth AI — Async Real-Time Monitoring Server{Colors.RESET}")
-    print(f"{Colors.BOLD}{'=' * 60}{Colors.RESET}\n")
+    logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(name)s: %(message)s")
     server = AsyncHearthServer()
     try:
         await server.start()
     except KeyboardInterrupt:
-        print(f"\n{Colors.YELLOW}[INFO]{Colors.RESET} Server shutting down...")
         server.print_session_summary()
 
 
@@ -386,4 +568,4 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print(f"\n{Colors.CYAN}[INFO]{Colors.RESET} Server stopped.")
+        print("\n[INFO] Server stopped.")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import os
 import threading
+from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 import pandas as pd
 import numpy as np
@@ -10,14 +11,14 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 import sys
-from paths import _data_path
-from constants import news2_score
+from paths import _path
 from config import (EXERTION_BIAS_HR, EXERTION_BIAS_SBP, RING_BUFFER_SIZE,
                     DEFAULT_EPOCHS, DEFAULT_BATCH_SIZE, DEFAULT_LR,
                     DEFAULT_WEIGHT_DECAY, RISK_LABEL_THRESHOLD,
-                    LOW_CONFIDENCE_THRESHOLD)
-from constants import (VITALS, N_VITALS, N_FEATURES, VITAL_BOUNDS,
-                       LABEL_TO_IDX, IDX_TO_LABEL, NUM_CLASSES, CLINICAL_MEDIANS)
+                    LOW_CONFIDENCE_THRESHOLD, LOOKAHEAD_DAYS, WINDOW_DAYS)
+from constants import (VITALS, N_VITALS, FEATURE_NAMES, N_FEATURES, VITAL_BOUNDS,
+                       LABEL_TO_IDX, IDX_TO_LABEL, NUM_CLASSES, CLINICAL_MEDIANS,
+                       news2_score, classify_severity, coerce_activity)
 from .layers import (FocalLoss, GhostBatchNorm, GLUBlock,
                      AttentiveTransformer, FeatureTransformer, TabNet)
 
@@ -39,7 +40,7 @@ _DEVICE_LABEL: dict = {
 }
 print(f"[ENGINE] Compute device: {_DEVICE_LABEL.get(DEVICE.type, DEVICE.type)}")
 
-CHECKPOINT_PATH = _data_path("hearth_tabnet.pth")
+CHECKPOINT_PATH = _path("hearth_tabnet.pth")
 
 
 def normalize_vitals_tanaka(reading: dict) -> dict:
@@ -64,14 +65,15 @@ def normalize_vitals_tanaka(reading: dict) -> dict:
 
 
 class DeviceRingBuffer:
-    
+
     N_BASE_FEATURES = N_VITALS + 1
     IDX_HR   = 0
     IDX_SPO2 = 4
-    
-    def __init__(self, buffer_size: int = RING_BUFFER_SIZE):
+
+    def __init__(self, buffer_size: int = RING_BUFFER_SIZE, max_patients: int = 10_000):
         self.buffer_size = buffer_size
-        self._buffers: Dict[str, Tuple[torch.Tensor, int]] = {}
+        self.max_patients = max_patients
+        self._buffers: "OrderedDict[str, Tuple[np.ndarray, int]]" = OrderedDict()
         self._lock = threading.Lock()
         fallback_values = [
             _normalize(CLINICAL_MEDIANS[k], k) if k in VITAL_BOUNDS
@@ -79,153 +81,154 @@ class DeviceRingBuffer:
                   else float(CLINICAL_MEDIANS.get(k, 0.0)))
             for k in ["heart_rate", "systolic_bp", "diastolic_bp", "body_temp", "spo2", "activity"]
         ]
-        self._fallback = torch.tensor(fallback_values, dtype=torch.float32, device=DEVICE)
+        self._fallback_np = np.asarray(fallback_values, dtype=np.float32)
 
-    def _get_or_create_buffer(self, patient_id: str) -> Tuple[torch.Tensor, int]:
-        if patient_id not in self._buffers:
-            buffer = torch.full((self.buffer_size, self.N_BASE_FEATURES), float("nan"),
-                                dtype=torch.float32, device=DEVICE)
-            self._buffers[patient_id] = (buffer, 0)
-        return self._buffers[patient_id]
+    def _get_or_create_buffer(self, patient_id: str) -> Tuple[np.ndarray, int]:
+        if patient_id in self._buffers:
+            self._buffers.move_to_end(patient_id)
+            return self._buffers[patient_id]
+        if len(self._buffers) >= self.max_patients:
+            self._buffers.popitem(last=False)
+        buf = np.full((self.buffer_size, self.N_BASE_FEATURES), np.nan, dtype=np.float32)
+        self._buffers[patient_id] = (buf, 0)
+        return buf, 0
+
+    def _push_and_impute_np(self, patient_id: str, base_row: np.ndarray) -> np.ndarray:
+        buf, pos = self._get_or_create_buffer(patient_id)
+        buf[pos] = base_row
+        self._buffers[patient_id] = (buf, (pos + 1) % self.buffer_size)
+
+        med = self._fallback_np.copy()
+        valid_cols = ~np.isnan(buf).all(axis=0)
+        if valid_cols.any():
+            med[valid_cols] = np.nanmedian(buf[:, valid_cols], axis=0)
+
+        imputed_base = np.where(np.isnan(base_row), med, base_row)
+        # delta features: deviation from patient's recent baseline, scaled to match training
+        # VITAL_BOUNDS HR range 200 / 50.0 = 4.0; SpO2 range 50 / 10.0 = 5.0
+        delta_hr   = (imputed_base[self.IDX_HR]   - med[self.IDX_HR])   * 4.0
+        delta_spo2 = (imputed_base[self.IDX_SPO2] - med[self.IDX_SPO2]) * 5.0
+
+        out = np.empty(N_FEATURES, dtype=np.float32)
+        out[:self.N_BASE_FEATURES] = imputed_base
+        out[self.N_BASE_FEATURES]     = delta_hr
+        out[self.N_BASE_FEATURES + 1] = delta_spo2
+        return out
 
     def push_and_impute(self, patient_id: str, reading: torch.Tensor) -> torch.Tensor:
+        if isinstance(reading, torch.Tensor):
+            base_row = reading[:self.N_BASE_FEATURES].detach().cpu().numpy().astype(np.float32, copy=False)
+        else:
+            base_row = np.asarray(reading[:self.N_BASE_FEATURES], dtype=np.float32)
         with self._lock:
-            buffer, pos = self._get_or_create_buffer(patient_id)
-
-            # push new reading into circular buffer
-            base_reading = reading[:self.N_BASE_FEATURES]
-            buffer[pos] = base_reading
-            self._buffers[patient_id] = (buffer, (pos + 1) % self.buffer_size)
-
-            # fill NaN gaps with rolling median from this patient's history
-            medians = torch.nanmedian(buffer, dim=0).values
-            medians = torch.where(torch.isnan(medians), self._fallback, medians)
-
-            nan_mask = torch.isnan(base_reading)
-            imputed_base = torch.where(nan_mask, medians, base_reading)
-
-            # delta features: deviation from patient's recent baseline, normalized to match training
-            # training uses raw BPM delta / 50.0 and raw SpO2 delta / 10.0
-            # VITAL_BOUNDS for HR: [20, 220] → range 200; for SpO2: [50, 100] → range 50
-            # normalized delta × range gives approximate raw delta → divide by training scale
-            delta_hr   = (imputed_base[self.IDX_HR]   - medians[self.IDX_HR])   * 200.0 / 50.0
-            delta_spo2 = (imputed_base[self.IDX_SPO2] - medians[self.IDX_SPO2]) * 50.0  / 10.0
-            
-            return torch.cat([imputed_base, torch.tensor([delta_hr, delta_spo2], device=DEVICE)])
+            out = self._push_and_impute_np(patient_id, base_row)
+        return torch.from_numpy(out).to(DEVICE)
 
     def batch_impute(self, patient_id: str, readings: torch.Tensor) -> torch.Tensor:
-        return torch.stack([self.push_and_impute(patient_id, readings[i])
-                            for i in range(readings.size(0))])
-
-    def clear_patient(self, patient_id: str):
+        if isinstance(readings, torch.Tensor):
+            arr = readings[:, :self.N_BASE_FEATURES].detach().cpu().numpy().astype(np.float32, copy=False)
+        else:
+            arr = np.asarray(readings, dtype=np.float32)[:, :self.N_BASE_FEATURES]
+        out = np.empty((arr.shape[0], N_FEATURES), dtype=np.float32)
         with self._lock:
-            self._buffers.pop(patient_id, None)
+            for i in range(arr.shape[0]):
+                out[i] = self._push_and_impute_np(patient_id, arr[i])
+        return torch.from_numpy(out).to(DEVICE)
+
+    def impute_patients_batch(
+        self,
+        patient_reading_indices: Dict[str, List[int]],
+        X_np: np.ndarray,
+    ) -> torch.Tensor:
+        n = X_np.shape[0]
+        out = np.empty((n, N_FEATURES), dtype=np.float32)
+        with self._lock:
+            for pid, idxs in patient_reading_indices.items():
+                for global_i in idxs:
+                    out[global_i] = self._push_and_impute_np(pid, X_np[global_i])
+        return torch.from_numpy(out).to(DEVICE)
 
 
 
 def derive_severity(reading: dict) -> str:
     def _f(key):
         v = reading.get(key)
-        if v is None: return None
+        if v is None:
+            return None
         try:
             fv = float(v)
             return None if math.isnan(fv) else fv
         except (TypeError, ValueError):
             return None
 
-    hr   = _f("heart_rate")  or CLINICAL_MEDIANS["heart_rate"]
-    sbp  = _f("systolic_bp") or CLINICAL_MEDIANS["systolic_bp"]
-    temp = _f("body_temp")   or CLINICAL_MEDIANS["body_temp"]
-    spo2 = _f("spo2")        or CLINICAL_MEDIANS["spo2"]
-    act  = reading.get("activity", 0)
-    if isinstance(act, str):
-        is_active = act.strip().lower() == "active"
-    else:
-        is_active = isinstance(act, (int, float)) and act >= 3
+    hr_v   = _f("heart_rate")
+    sbp_v  = _f("systolic_bp")
+    temp_v = _f("body_temp")
+    spo2_v = _f("spo2")
+    hr   = hr_v   if hr_v   is not None else CLINICAL_MEDIANS["heart_rate"]
+    sbp  = sbp_v  if sbp_v  is not None else CLINICAL_MEDIANS["systolic_bp"]
+    temp = temp_v if temp_v is not None else CLINICAL_MEDIANS["body_temp"]
+    spo2 = spo2_v if spo2_v is not None else CLINICAL_MEDIANS["spo2"]
+    is_active = coerce_activity(reading.get("activity", 0)) >= 3
 
-    score, max_single = news2_score(hr, sbp, temp, spo2, is_active)
-    
-    if score >= 5 or max_single >= 3:
-        base_label = "Critical"
-    elif score >= 2:
-        base_label = "Unhealthy"
-    else:
-        base_label = "Healthy"
-
-    # tachycardia + hypotension pattern: only escalate when base is Unhealthy
-    eff_hr  = max(hr  - EXERTION_BIAS_HR,  25.0) if is_active else hr
-    eff_sbp = max(sbp - EXERTION_BIAS_SBP, 50.0) if is_active else sbp
-    if base_label == "Unhealthy" and eff_hr > 90 and eff_sbp < 110:
-        return "Critical"
-    return base_label
+    return classify_severity(
+        hr, sbp, temp, spo2,
+        is_active=is_active,
+        exertion_bias_hr=EXERTION_BIAS_HR,
+        exertion_bias_sbp=EXERTION_BIAS_SBP,
+    )
 
 
 def derive_severity_vectorized(df) -> "pd.Series":
-    import pandas as pd
-
     def _col(name):
         if name in df.columns:
-            return pd.to_numeric(df[name], errors="coerce").fillna(CLINICAL_MEDIANS.get(name, 0))
-        return pd.Series(CLINICAL_MEDIANS.get(name, 0), index=df.index)
+            return pd.to_numeric(df[name], errors="coerce").fillna(CLINICAL_MEDIANS.get(name, 0.0)).to_numpy(dtype=np.float64)
+        return np.full(len(df), CLINICAL_MEDIANS.get(name, 0.0), dtype=np.float64)
 
     hr   = _col("heart_rate")
     sbp  = _col("systolic_bp")
     temp = _col("body_temp")
     spo2 = _col("spo2")
 
-    act_raw   = df.get("activity", pd.Series(0, index=df.index))
-    act_numeric = pd.to_numeric(act_raw, errors="coerce").fillna(0)
-    act_str     = act_raw.astype(str).str.strip().str.lower()
-    is_active = (act_numeric >= 3) | (act_str == "active")
+    act_raw = df["activity"] if "activity" in df.columns else pd.Series(0, index=df.index)
+    act_numeric = pd.to_numeric(act_raw, errors="coerce").fillna(0).to_numpy(dtype=np.float64)
+    act_str = act_raw.astype(str).str.strip().str.lower().to_numpy()
+    is_active = (act_numeric >= 3) | (act_str == "active") | (act_str == "walking") | (act_str == "vigorous") | (act_str == "intense")
 
-    eff_hr  = np.where(is_active, hr  - EXERTION_BIAS_HR,  hr ).clip(25, 220)
-    eff_sbp = np.where(is_active, sbp - EXERTION_BIAS_SBP, sbp).clip(50, 280)
+    eff_hr  = np.where(is_active, np.maximum(hr  - EXERTION_BIAS_HR,  25.0), hr)
+    eff_sbp = np.where(is_active, np.maximum(sbp - EXERTION_BIAS_SBP, 50.0), sbp)
 
-    def _hr_score(h):
-        s = np.zeros(len(df), dtype=int)
-        s = np.where((h <= 40) | (h >= 131), 3, s)
-        s = np.where((h >= 111) & (h <= 130), 2, s)
-        s = np.where(((h >= 41) & (h <= 50)) | ((h >= 91) & (h <= 110)), 1, s)
-        return s
+    s_hr = np.where(
+        (eff_hr <= 40.0) | (eff_hr > 130.0), 3,
+        np.where(eff_hr > 110.0, 2,
+                 np.where((eff_hr <= 50.0) | (eff_hr > 90.0), 1, 0))
+    )
+    s_sbp = np.where(
+        (eff_sbp <= 90.0) | (eff_sbp >= 220.0), 3,
+        np.where(eff_sbp <= 100.0, 2,
+                 np.where(eff_sbp <= 110.0, 1, 0))
+    )
+    s_spo2 = np.where(
+        spo2 <= 91.0, 3,
+        np.where(spo2 <= 93.0, 2,
+                 np.where(spo2 <= 95.0, 1, 0))
+    )
+    s_temp = np.where(
+        temp <= 35.0, 3,
+        np.where(temp > 39.0, 2,
+                 np.where((temp <= 36.0) | (temp > 38.0), 1, 0))
+    )
 
-    def _sbp_score(b):
-        s = np.zeros(len(df), dtype=int)
-        s = np.where((b <= 90) | (b >= 220), 3, s)
-        s = np.where((b >= 91) & (b <= 100),  2, s)
-        s = np.where((b >= 101) & (b <= 110), 1, s)
-        return s
+    total = s_hr + s_sbp + s_spo2 + s_temp
+    max_single = np.maximum.reduce([s_hr, s_sbp, s_spo2, s_temp])
 
-    def _spo2_score(o):
-        s = np.zeros(len(df), dtype=int)
-        s = np.where(o <= 91, 3, s)
-        s = np.where((o >= 92) & (o <= 93), 2, s)
-        s = np.where((o >= 94) & (o <= 95), 1, s)
-        return s
-
-    def _temp_score(t):
-        s = np.zeros(len(df), dtype=int)
-        s = np.where(t <= 35.0, 3, s)
-        s = np.where((t >= 35.1) & (t <= 36.0), 1, s)
-        s = np.where((t >= 38.1) & (t <= 39.0), 1, s)
-        s = np.where(t >= 39.1, 2, s)
-        return s
-
-    total      = _hr_score(eff_hr) + _sbp_score(eff_sbp) + _spo2_score(spo2) + _temp_score(temp)
-    max_single = np.maximum.reduce([_hr_score(eff_hr), _sbp_score(eff_sbp),
-                                    _spo2_score(spo2), _temp_score(temp)])
-
-    base_label = pd.Series(np.where(
+    base_label = np.where(
         (total >= 5) | (max_single >= 3), "Critical",
         np.where(total >= 2, "Unhealthy", "Healthy")
-    ), index=df.index)
-
-    eff_hr_v  = np.where(is_active, (hr  - 15.0).clip(lower=25), hr)
-    eff_sbp_v = np.where(is_active, (sbp - 15).clip(lower=50), sbp)
-    # tachycardia + hypotension: only escalate when NEWS2 already flags concern (total >= 1)
-    geri_critical = (base_label == "Unhealthy") & (eff_hr_v > 90) & (eff_sbp_v < 110)
-    result = base_label.copy()
-    result[geri_critical] = "Critical"
-    return result
+    )
+    # tachycardia + hypotension: escalate when NEWS2 already flags Unhealthy (total >= 2)
+    geri_critical = (base_label == "Unhealthy") & (eff_hr > 90.0) & (eff_sbp < 110.0)
+    return pd.Series(np.where(geri_critical, "Critical", base_label), index=df.index)
 
 
 # min-max scale to [0, 1] using clinical bounds
@@ -234,7 +237,7 @@ def _normalize(value: float, vital: str) -> float:
     return float(np.clip((value - lo) / (hi - lo + 1e-8), 0.0, 1.0))
 
 
-def reading_to_vec(reading: dict) -> Optional[np.ndarray]:
+def reading_to_vec(reading: dict) -> np.ndarray:
     vec = []
     for v in VITALS:
         val = reading.get(v)
@@ -245,15 +248,26 @@ def reading_to_vec(reading: dict) -> Optional[np.ndarray]:
                 vec.append(_normalize(float(val), v))
             except (TypeError, ValueError):
                 vec.append(float("nan"))
-    act = reading.get("activity", 0)
-    if isinstance(act, str):
-        act = 3 if act.strip().lower() == "active" else 0
-    try:
-        act_norm = float(act) / 5.0
-    except (TypeError, ValueError):
-        act_norm = 0.0
-    vec.append(max(0.0, min(1.0, act_norm)))
+    vec.append(coerce_activity(reading.get("activity", 0)) / 5.0)
     return np.array(vec, dtype=np.float32)
+
+
+def readings_to_base_matrix(readings: List[dict]) -> np.ndarray:
+    n = len(readings)
+    X_np = np.full((n, DeviceRingBuffer.N_BASE_FEATURES), np.nan, dtype=np.float32)
+    for i, r in enumerate(readings):
+        for j, vital in enumerate(VITALS):
+            val = r.get(vital)
+            if val is not None:
+                try:
+                    fval = float(val)
+                    if not math.isnan(fval):
+                        lo, hi = VITAL_BOUNDS[vital]
+                        X_np[i, j] = max(0.0, min(1.0, (fval - lo) / (hi - lo + 1e-8)))
+                except (TypeError, ValueError):
+                    pass
+        X_np[i, N_VITALS] = coerce_activity(r.get("activity", 0)) / 5.0
+    return X_np
 
 
 def reading_to_tensor(reading: dict, device: torch.device = DEVICE) -> torch.Tensor:
@@ -272,31 +286,46 @@ class TabNetEngine:
 
     def _load(self):
         try:
-            checkpoint = torch.load(self.checkpoint_path, map_location=DEVICE, weights_only=False)
-            self.model = TabNet(
-                input_dim  = checkpoint.get("input_dim",  N_FEATURES),
-                output_dim = checkpoint.get("output_dim", NUM_CLASSES),
-                n_d        = checkpoint.get("n_d", 32),
-                n_a        = checkpoint.get("n_a", 32),
-                n_steps    = checkpoint.get("n_steps", 5),
+            checkpoint = torch.load(self.checkpoint_path, map_location=DEVICE, weights_only=True)
+            input_dim = int(checkpoint.get("input_dim", N_FEATURES))
+            output_dim = int(checkpoint.get("output_dim", NUM_CLASSES))
+            if input_dim != N_FEATURES or output_dim != NUM_CLASSES:
+                raise ValueError(
+                    f"Incompatible Stage-1 checkpoint shape "
+                    f"(input_dim={input_dim}, output_dim={output_dim}; "
+                    f"expected {N_FEATURES}, {NUM_CLASSES})"
+                )
+            model = TabNet(
+                input_dim  = input_dim,
+                output_dim = output_dim,
+                n_d        = int(checkpoint.get("n_d", 32)),
+                n_a        = int(checkpoint.get("n_a", 32)),
+                n_steps    = int(checkpoint.get("n_steps", 5)),
             ).to(DEVICE)
-            self.model.load_state_dict(checkpoint["model_state_dict"])
-            self.model.eval()
-            self.is_ready = True
+            state_dict = {
+                k: v for k, v in checkpoint["model_state_dict"].items()
+                if not k.startswith("initial_embedding.")
+            }
+            model.load_state_dict(state_dict)
+            model.eval()
 
-            try:
-                with torch.no_grad():
-                    _dummy = torch.zeros(1, N_FEATURES, device=DEVICE)
-                    self.model(_dummy)
-            except Exception:
-                pass
+            with torch.no_grad():
+                _dummy = torch.zeros(1, N_FEATURES, device=DEVICE)
+                model(_dummy)
+
+            self.model = model
+            self.is_ready = True
         except Exception as e:
             print(f"[WARN] Failed to load model: {e}")
+            self.model = None
             self.is_ready = False
 
     def _save(self, config: dict = None):
         if self.model is None:
             return
+        parent_dir = os.path.dirname(self.checkpoint_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
         checkpoint = {
             "model_state_dict": self.model.state_dict(),
             "input_dim": N_FEATURES, "output_dim": NUM_CLASSES,
@@ -306,171 +335,53 @@ class TabNetEngine:
             checkpoint.update(config)
         torch.save(checkpoint, self.checkpoint_path)
 
-    def classify_reading(self, patient_id: str, reading: dict) -> dict:
-        raw_tensor = reading_to_tensor(reading)
-        imputed    = self.ring_buffer.push_and_impute(patient_id, raw_tensor)
-
-        if not self.is_ready or self.model is None:
-            status = derive_severity(reading)
-            idx    = LABEL_TO_IDX[status]
-            probs  = [0.08, 0.08, 0.08]
-            # Use LOW_CONFIDENCE_THRESHOLD + small margin so rule-based predictions
-            # are treated the same as model predictions by the downgrade logic
-            probs[idx] = LOW_CONFIDENCE_THRESHOLD + 0.05
-            feature_names_full = VITALS + ["activity", "delta_hr", "delta_spo2"]
-            return {
-                "status": status, "confidence": probs[idx],
-                "probabilities": {IDX_TO_LABEL[i]: round(probs[i], 4) for i in range(3)},
-                "attention": {v: round(1.0 / len(feature_names_full), 4) for v in feature_names_full},
-                "model": "rule-based-NEWS2",
-            }
-
-        self.model.eval()
-        with torch.no_grad():
-            x             = imputed.unsqueeze(0)
-            status_logits, _, attention = self.model(x, return_attention=True)
-            probs         = F.softmax(status_logits, dim=1).squeeze(0)
-            idx           = probs.argmax().item()
-
-        feature_names  = VITALS + ["activity"]
-        attention_dict = {name: round(float(attention[0, i]), 4) for i, name in enumerate(feature_names)}
-
-        return {
-            "status": IDX_TO_LABEL[idx], "confidence": float(probs[idx]),
-            "probabilities": {IDX_TO_LABEL[i]: round(float(probs[i]), 4) for i in range(3)},
-            "attention": attention_dict, "model": "Hearth Model",
-        }
-
-    def classify_batch_fast(self, readings: List[dict]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def classify_patient_readings(
+        self,
+        patient_reading_indices: Dict[str, List[int]],
+        readings: List[dict],
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Batch-classify patient readings using TabNet or NEWS2 fallback."""
         n = len(readings)
         if n == 0:
-            return np.array([]), np.array([]), np.array([])
+            return (
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.float32),
+                np.empty((0, N_FEATURES), dtype=np.float32),
+            )
+        if self.is_ready and self.model is not None:
+            X = self.impute_all_patients(patient_reading_indices, readings)
+            with self._lock:
+                self.model.eval()
+                with torch.no_grad():
+                    status_logits, _, att = self.model(X, return_attention=True)
+                    probs = F.softmax(status_logits, dim=1)
+                    indices_t = probs.argmax(dim=1)
+                    confs_t = probs.gather(1, indices_t.unsqueeze(1)).squeeze(1)
+            return (
+                indices_t.cpu().numpy(),
+                confs_t.cpu().numpy(),
+                att.cpu().numpy() if att is not None
+                else np.full((n, N_FEATURES), 1.0 / N_FEATURES, dtype=np.float32),
+            )
 
-        X = np.zeros((n, N_FEATURES), dtype=np.float32)
+        indices = np.zeros(n, dtype=np.int64)
+        confidences = np.full(n, 0.80, dtype=np.float32)
+        attention = np.full((n, N_FEATURES), 1.0 / N_FEATURES, dtype=np.float32)
         for i, r in enumerate(readings):
-            for j, vital in enumerate(VITALS):
-                val = r.get(vital)
-                if val is not None:
-                    try:
-                        fval = float(val)
-                        if not np.isnan(fval):
-                            lo, hi = VITAL_BOUNDS[vital]
-                            X[i, j] = np.clip((fval - lo) / (hi - lo + 1e-8), 0.0, 1.0)
-                        else:
-                            X[i, j] = np.nan
-                    except (TypeError, ValueError):
-                        X[i, j] = np.nan
-                else:
-                    X[i, j] = np.nan
-            act = r.get("activity", 0)
-            if isinstance(act, str):
-                act = 3 if act.strip().lower() == "active" else 0
-            try:
-                X[i, N_VITALS] = max(0.0, min(1.0, float(act) / 5.0))
-            except (TypeError, ValueError):
-                X[i, N_VITALS] = 0.0
-
-        for j in range(N_FEATURES):
-            col      = X[:, j]
-            nan_mask = np.isnan(col)
-            if nan_mask.any():
-                valid      = col[~nan_mask]
-                fill_val   = np.median(valid) if len(valid) > 0 else 0.5
-                X[nan_mask, j] = fill_val
-
-        if not self.is_ready or self.model is None:
-            return (np.zeros(n, dtype=np.int64),
-                    np.full(n, 0.8, dtype=np.float32),
-                    np.full((n, N_FEATURES), 1.0 / N_FEATURES, dtype=np.float32))
-
-        X_tensor = torch.tensor(X, dtype=torch.float32, device=DEVICE)
-        self.model.eval()
-        with torch.no_grad():
-            status_logits, _, att = self.model(X_tensor, return_attention=True)
-            probs        = F.softmax(status_logits, dim=1)
-            indices      = probs.argmax(dim=1)
-            confidences  = probs.gather(1, indices.unsqueeze(1)).squeeze(1)
-
-        return (
-            indices.cpu().numpy(),
-            confidences.cpu().numpy(),
-            att.cpu().numpy() if att is not None else np.full((n, N_FEATURES), 1.0 / N_FEATURES),
-        )
-
-    def classify_patient_batch(self, patient_id: str, readings: List[dict]) -> List[dict]:
-        if not readings:
-            return []
-        if not self.is_ready or self.model is None:
-            return [self.classify_reading(patient_id, r) for r in readings]
-
-        raw_tensors = torch.stack([reading_to_tensor(r) for r in readings])
-        imputed     = self.ring_buffer.batch_impute(patient_id, raw_tensors)
-
-        self.model.eval()
-        with torch.no_grad():
-            status_logits, risk_logits, attention = self.model(imputed, return_attention=True)
-            probs   = F.softmax(status_logits, dim=1)
-            indices = probs.argmax(dim=1)
-
-        feature_names = VITALS + ["activity"]
-        results = []
-        for i in range(len(readings)):
-            idx = indices[i].item()
-            p   = probs[i]
-            att = attention[i] if attention is not None else None
-            results.append({
-                "status":      IDX_TO_LABEL[idx],
-                "confidence":  float(p[idx]),
-                "probabilities": {IDX_TO_LABEL[k]: round(float(p[k]), 4) for k in range(3)},
-                "attention":   {name: round(float(att[j]), 4) if att is not None else 0.167
-                                for j, name in enumerate(feature_names)},
-                "model": "Hearth Model",
-            })
-        return results
+            indices[i] = LABEL_TO_IDX[derive_severity(r)]
+        return indices, confidences, attention
 
     def impute_all_patients(
         self,
         patient_reading_indices: Dict[str, List[int]],
         normalized_readings: List[dict],
     ) -> torch.Tensor:
-        n = len(normalized_readings)
-        N_BASE = DeviceRingBuffer.N_BASE_FEATURES
+        X_np = readings_to_base_matrix(normalized_readings)
+        return self.ring_buffer.impute_patients_batch(patient_reading_indices, X_np)
 
-        X_np = np.full((n, N_BASE), np.nan, dtype=np.float32)
-        for i, r in enumerate(normalized_readings):
-            for j, vital in enumerate(VITALS):
-                val = r.get(vital)
-                if val is not None:
-                    try:
-                        fval = float(val)
-                        if not math.isnan(fval):
-                            lo, hi = VITAL_BOUNDS[vital]
-                            X_np[i, j] = max(0.0, min(1.0, (fval - lo) / (hi - lo + 1e-8)))
-                    except (TypeError, ValueError):
-                        pass
-            act = r.get("activity", 0)
-            if isinstance(act, str):
-                act = 3 if act.strip().lower() == "active" else 0
-            try:
-                X_np[i, N_VITALS] = max(0.0, min(1.0, float(act) / 5.0))
-            except (TypeError, ValueError):
-                X_np[i, N_VITALS] = 0.0
-
-        X_raw = torch.tensor(X_np, dtype=torch.float32, device=DEVICE)
-
-        imputed_all = torch.zeros((n, N_FEATURES), dtype=torch.float32, device=DEVICE)
-        temp_ring_buffer = DeviceRingBuffer()
-        for pid, idxs in patient_reading_indices.items():
-            for global_i in idxs:
-                imputed_all[global_i] = temp_ring_buffer.push_and_impute(
-                    pid, X_raw[global_i]
-                )
-
-        return imputed_all
-
-    # 7-day lookahead risk prediction
+    # 7-day lookahead risk prediction (Stage-1 fallback)
     def predict_risk(self, patient_id: str, window_rows: List[dict]) -> Optional[dict]:
-        if len(window_rows) < 7 or not self.is_ready or self.model is None:
+        if len(window_rows) < WINDOW_DAYS or not self.is_ready or self.model is None:
             return None
 
         # daily summary rows use different column names than raw readings
@@ -484,13 +395,11 @@ class TabNetEngine:
                 mapped["body_temp"]    = mapped.pop("avg_temp", None)
                 mapped["spo2"]         = mapped.pop("avg_spo2", None)
                 mapped["activity"]     = mapped.pop("dominant_activity", 0)
-            # apply the same exertion bias used by real-time classification
-            mapped = normalize_vitals_tanaka(mapped)
             mapped_rows.append(mapped)
 
-        raw_tensors = torch.stack([reading_to_tensor(r) for r in mapped_rows])
-
-        imputed = self.ring_buffer.batch_impute(patient_id, raw_tensors)
+        raw_np = np.stack([reading_to_vec(r) for r in mapped_rows], axis=0)
+        tmp_buf = DeviceRingBuffer(buffer_size=len(mapped_rows))
+        imputed = tmp_buf.batch_impute(str(patient_id), raw_np)
 
         self.model.eval()
         with torch.no_grad():
@@ -500,9 +409,8 @@ class TabNetEngine:
             peak_day   = int(risk_probs.argmax().item())
             peak_score = float(risk_probs.max().item())
 
-        feature_names = VITALS + ["activity", "delta_hr", "delta_spo2"]
         att = attention[peak_day].cpu().numpy() if attention is not None else np.zeros(N_FEATURES)
-        top_factors = [feature_names[i] for i in np.argsort(att)[-3:][::-1]]
+        top_factors = [FEATURE_NAMES[i] for i in np.argsort(att)[-3:][::-1]]
 
         return {
             "risk_label":  "HIGH RISK" if risk_prob >= RISK_LABEL_THRESHOLD else "LOW RISK",
@@ -513,152 +421,142 @@ class TabNetEngine:
             "top_factors": top_factors,
         }
 
-    def train_from_db(self, max_samples: int = 500_000,
-                      epochs: int = DEFAULT_EPOCHS, batch_size: int = DEFAULT_BATCH_SIZE):
-        import pandas as pd
+    def _load_training_readings(
+        self, max_samples: int, sensor_db_path: Optional[str] = None
+    ) -> List[dict]:
         from data import logger as data_logger
-
-        print("\n" + "=" * 60)
-        print("  HEARTH AI — Model Training")
-        print("=" * 60)
-        print(f"  Device: {_DEVICE_LABEL.get(DEVICE.type, DEVICE.type)}")
-        print(f"  Batch Size: {batch_size}")
-
-        print("\n[1/4] Loading training data...")
-        dates = data_logger.get_dates_available()
+        dates = data_logger.get_dates_available(db_path=sensor_db_path)
         if not dates:
-            print("[ERROR] No data in database. Generate data first.")
-            return
-
-        all_readings = []
+            return []
+        all_readings: List[dict] = []
         for date in dates[:60]:
-            all_readings.extend(data_logger.get_readings_for_date(date))
+            all_readings.extend(
+                data_logger.get_readings_for_date(date, db_path=sensor_db_path)
+            )
             if len(all_readings) >= max_samples:
                 break
+        return all_readings
 
-        if len(all_readings) < 1000:
-            print(f"[ERROR] Insufficient data ({len(all_readings)} readings).")
-            return
-        print(f"       Loaded {len(all_readings):,} readings")
+    def _build_training_features(
+        self, all_readings: List[dict]
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        from datetime import date as _date
 
-
-        print("\n[2/4] Building feature matrix with temporal deltas...")
-        df = pd.DataFrame(all_readings)
+        df = pd.DataFrame(all_readings).reset_index(drop=True)
         df["status"] = derive_severity_vectorized(df)
 
-        df = df.reset_index(drop=True)
-        y_risk_arr = np.zeros(len(df), dtype=np.float32)
+        if "sim_date" not in df.columns:
+            if "timestamp" in df.columns:
+                df["sim_date"] = df["timestamp"].astype(str).str.slice(0, 10)
+            else:
+                df["sim_date"] = ""
+        elif "timestamp" in df.columns:
+            missing_date = df["sim_date"].isna() | (df["sim_date"].astype(str).str.strip() == "")
+            if missing_date.any():
+                df.loc[missing_date, "sim_date"] = (
+                    df.loc[missing_date, "timestamp"].astype(str).str.slice(0, 10)
+                )
+
+        date_to_ord: Dict[str, Optional[int]] = {}
+        for d_str in df["sim_date"].dropna().unique():
+            try:
+                date_to_ord[d_str] = _date.fromisoformat(str(d_str)[:10]).toordinal()
+            except ValueError:
+                date_to_ord[d_str] = None
+
+        ordinals_arr = df["sim_date"].map(date_to_ord).tolist()
+        y_risk = np.zeros(len(df), dtype=np.float32)
         for _, grp in df.groupby("patient_id", sort=False):
-            idxs     = grp.index.tolist()
+            idxs = grp.index.tolist()
             statuses = grp["status"].values
-            for ii, orig_idx in enumerate(idxs):
-                lookahead = statuses[ii + 1 : ii + 8]
-                if "Critical" in lookahead:
-                    y_risk_arr[orig_idx] = 1.0
+            crit_ordinals = {
+                ordinals_arr[orig_idx]
+                for orig_idx, st in zip(idxs, statuses)
+                if st == "Critical" and ordinals_arr[orig_idx] is not None
+            }
+            if not crit_ordinals:
+                continue
+            risk_ordinals = {
+                c_ord - offset
+                for c_ord in crit_ordinals
+                for offset in range(1, LOOKAHEAD_DAYS + 1)
+            }
+            for orig_idx in idxs:
+                d_ord = ordinals_arr[orig_idx]
+                if d_ord is not None and d_ord in risk_ordinals:
+                    y_risk[orig_idx] = 1.0
 
-        ROLLING_WINDOW = 10
-        
-        delta_hr_arr = np.zeros(len(df), dtype=np.float32)
-        delta_spo2_arr = np.zeros(len(df), dtype=np.float32)
+        # Coerce vital columns to float64 (Pandas 3.0 safe) and impute per-patient
+        # rolling medians BEFORE computing deltas to match live DeviceRingBuffer.
+        for col_name in VITALS:
+            if col_name in df.columns:
+                df[col_name] = pd.to_numeric(df[col_name], errors="coerce").astype(np.float64)
+            else:
+                df[col_name] = np.nan
 
-        for pid, grp in df.groupby("patient_id", sort=False):
-            idxs = grp.index.tolist()
-            hr_vals   = grp["heart_rate"].fillna(CLINICAL_MEDIANS["heart_rate"]).values
-            spo2_vals = grp["spo2"].fillna(CLINICAL_MEDIANS["spo2"]).values
-            
-            for i, orig_idx in enumerate(idxs):
-                start = max(0, i - ROLLING_WINDOW + 1)
-                hr_window   = hr_vals[start:i+1]
-                spo2_window = spo2_vals[start:i+1]
-                
-                hr_median   = float(np.median(hr_window))
-                spo2_median = float(np.median(spo2_window))
-                
-                delta_hr_arr[orig_idx]   = hr_vals[i] - hr_median
-                delta_spo2_arr[orig_idx] = spo2_vals[i] - spo2_median
+        nan_before = int(df[VITALS].isna().sum().sum())
+        grouped = df.groupby("patient_id", sort=False)
+        for col_name in VITALS:
+            fallback = CLINICAL_MEDIANS[col_name]
+            df[col_name] = grouped[col_name].transform(
+                lambda s, fb=fallback: s.fillna(
+                    s.shift(1).rolling(RING_BUFFER_SIZE, min_periods=1).median()
+                ).fillna(fb)
+            )
+        if nan_before:
+            print(f"       Per-patient rolling-median imputation: {nan_before:,} NaN cells filled")
 
-        df["delta_hr"]   = delta_hr_arr
-        df["delta_spo2"] = delta_spo2_arr
+        # Compute deltas on the imputed per-patient series (matching live inference)
+        grouped = df.groupby("patient_id", sort=False)
+        hr_roll_med = grouped["heart_rate"].transform(
+            lambda s: s.rolling(RING_BUFFER_SIZE, min_periods=1).median()
+        )
+        spo2_roll_med = grouped["spo2"].transform(
+            lambda s: s.rolling(RING_BUFFER_SIZE, min_periods=1).median()
+        )
+        delta_hr_norm = ((df["heart_rate"] - hr_roll_med) / 50.0).to_numpy(dtype=np.float32)
+        delta_spo2_norm = ((df["spo2"] - spo2_roll_med) / 10.0).to_numpy(dtype=np.float32)
 
-        _BASE_COLS = VITALS
-        _ROLLING_IMP_WINDOW = RING_BUFFER_SIZE
-        _nan_filled_total = 0
+        X = np.empty((len(df), N_FEATURES), dtype=np.float32)
+        for j, vital in enumerate(VITALS):
+            lo, hi = VITAL_BOUNDS[vital]
+            arr = df[vital].to_numpy(dtype=np.float32)
+            X[:, j] = np.clip((arr - lo) / (hi - lo + 1e-8), 0.0, 1.0)
 
-        for pid, grp in df.groupby("patient_id", sort=False):
-            idxs = grp.index.tolist()
-            for col_name in _BASE_COLS:
-                vals = grp[col_name].values.copy().astype(float)
-                for i in range(len(vals)):
-                    if np.isnan(vals[i]):
-                        start = max(0, i - _ROLLING_IMP_WINDOW + 1)
-                        window = vals[start:i]
-                        valid_in_window = window[~np.isnan(window)]
-                        if len(valid_in_window) > 0:
-                            vals[i] = float(np.median(valid_in_window))
-                        else:
-                            vals[i] = CLINICAL_MEDIANS.get(col_name, 0.0)
-                        _nan_filled_total += 1
-                df.loc[idxs, col_name] = vals
+        act_raw = df["activity"] if "activity" in df.columns else pd.Series(0, index=df.index)
+        act_arr = np.fromiter((coerce_activity(v) for v in act_raw), dtype=np.float32, count=len(df))
+        X[:, N_VITALS] = act_arr / 5.0
+        X[:, N_VITALS + 1] = delta_hr_norm
+        X[:, N_VITALS + 2] = delta_spo2_norm
 
-        if _nan_filled_total:
-            print(f"       Per-patient rolling-median imputation: "
-                  f"{_nan_filled_total:,} NaN cells filled")
-
-        X_list, y_status_list, y_risk_list = [], [], []
-        records = df.to_dict("records")
-        for orig_idx, row in enumerate(records):
-            vec = reading_to_vec(row)
-            if vec is not None:
-                delta_hr_norm   = row["delta_hr"] / 50.0
-                delta_spo2_norm = row["delta_spo2"] / 10.0
-                full_vec = np.concatenate([vec, [delta_hr_norm, delta_spo2_norm]])
-                X_list.append(full_vec)
-                y_status_list.append(LABEL_TO_IDX.get(row["status"], 0))
-                y_risk_list.append(y_risk_arr[orig_idx])
-
-        X        = np.vstack(X_list)
-        y_status = np.array(y_status_list, dtype=np.int64)
-        y_risk   = np.array(y_risk_list,   dtype=np.float32)
-
-        _feature_keys = VITALS + ["activity", "delta_hr", "delta_spo2"]
-        _norm_fallback = np.array([
+        norm_fallback = np.array([
             _normalize(CLINICAL_MEDIANS[k], k) if k in VITAL_BOUNDS
             else float(CLINICAL_MEDIANS.get(k, 0.0))
-            for k in _feature_keys
+            for k in FEATURE_NAMES
         ], dtype=np.float32)
-
-        nan_cols_filled = 0
         for j in range(N_FEATURES):
-            col      = X[:, j]
-            nan_mask = np.isnan(col)
+            nan_mask = np.isnan(X[:, j])
             if nan_mask.any():
-                X[nan_mask, j] = float(_norm_fallback[j])
-                nan_cols_filled += 1
+                X[nan_mask, j] = float(norm_fallback[j])
 
-        if nan_cols_filled:
-            print(f"       Final NaN safety net: {nan_cols_filled} feature(s) "
-                  f"still had gaps (filled with CLINICAL_MEDIANS fallback)")
+        y_status = df["status"].map(lambda s: LABEL_TO_IDX.get(s, 0)).to_numpy(dtype=np.int64)
+        return X, y_status, y_risk
 
-        print(f"       Features: {X.shape[0]:,} samples × {X.shape[1]} features")
-
-        unique, counts = np.unique(y_status, return_counts=True)
-        print("       Class distribution:")
-        for idx, cnt in zip(unique, counts):
-            print(f"         {IDX_TO_LABEL[idx]}: {cnt:,} ({cnt/len(y_status)*100:.1f}%)")
-
-        from sklearn.model_selection import train_test_split
-        X_train, X_test, y_status_train, y_status_test, y_risk_train, y_risk_test = train_test_split(
-            X, y_status, y_risk, test_size=0.2, random_state=42, stratify=y_status
-        )
-
+    def _resample_training_split(
+        self, X_train: np.ndarray, y_status_train: np.ndarray, y_risk_train: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         try:
             from imblearn.over_sampling import SMOTE
             from imblearn.under_sampling import RandomUnderSampler
             from imblearn.pipeline import Pipeline as ImbPipeline
 
             unique_tr, counts_tr = np.unique(y_status_train, return_counts=True)
-            max_minority = int(max(counts_tr[unique_tr != 0]) if len(counts_tr) > 1 else counts_tr[0])
-            healthy_target = max(max_minority * 2, int(counts_tr[unique_tr == 0][0] * 0.4)) if 0 in unique_tr else max_minority * 2
+            minority_counts = counts_tr[unique_tr != 0]
+            max_minority = int(max(minority_counts) if len(minority_counts) > 0 else counts_tr[0])
+            healthy_target = (
+                max(max_minority * 2, int(counts_tr[unique_tr == 0][0] * 0.4))
+                if 0 in unique_tr else max_minority * 2
+            )
             minority_target = max(max_minority, int(healthy_target * 0.5))
 
             over_strategy = {}
@@ -670,16 +568,17 @@ class TabNetEngine:
                     over_strategy[idx] = max(int(cnt), minority_target)
 
             steps = []
-            if over_strategy:
-                steps.append(('over', SMOTE(sampling_strategy=over_strategy, random_state=42, k_neighbors=min(5, min(counts_tr[unique_tr != 0]) - 1) if min(counts_tr[unique_tr != 0]) > 1 else 1)))
+            if over_strategy and len(minority_counts) > 0:
+                k_nb = min(5, int(min(minority_counts)) - 1) if int(min(minority_counts)) > 1 else 1
+                steps.append(("over", SMOTE(sampling_strategy=over_strategy, random_state=42, k_neighbors=k_nb)))
             if under_strategy:
-                steps.append(('under', RandomUnderSampler(sampling_strategy=under_strategy, random_state=42)))
+                steps.append(("under", RandomUnderSampler(sampling_strategy=under_strategy, random_state=42)))
 
             if steps:
                 X_train_aug = np.column_stack([X_train, y_risk_train])
                 pipeline = ImbPipeline(steps=steps)
                 X_resampled, y_status_train = pipeline.fit_resample(X_train_aug, y_status_train)
-                X_train      = X_resampled[:, :-1]
+                X_train = X_resampled[:, :-1].astype(np.float32)
                 y_risk_train = X_resampled[:, -1].astype(np.float32)
 
                 unique_rs, counts_rs = np.unique(y_status_train, return_counts=True)
@@ -691,6 +590,168 @@ class TabNetEngine:
                   "Install with: pip install imbalanced-learn")
         except Exception as e:
             print(f"       [WARN] SMOTE resampling failed ({e}), continuing with original data.")
+        return X_train, y_status_train, y_risk_train
+
+    def _evaluate_and_report(
+        self, train_loader: DataLoader, test_loader: DataLoader, best_recall: float
+    ):
+        from sklearn.metrics import (
+            confusion_matrix,
+            precision_score,
+            recall_score,
+            f1_score,
+        )
+
+        self.model.eval()
+        train_preds_all, train_labels_all = [], []
+        with torch.no_grad():
+            for batch_x, batch_y_status, _ in train_loader:
+                status_logits, _, _ = self.model(batch_x.to(DEVICE))
+                train_preds_all.extend(status_logits.argmax(dim=1).cpu().numpy())
+                train_labels_all.extend(batch_y_status.numpy())
+        train_accuracy = float(
+            (np.array(train_preds_all) == np.array(train_labels_all)).mean()
+        ) if train_labels_all else 0.0
+
+        # Re-evaluate the reloaded best checkpoint on test_loader (not stale final epoch)
+        all_preds_list, all_labels_list = [], []
+        att_sum = np.zeros(N_FEATURES, dtype=np.float64)
+        att_count = 0
+        with torch.no_grad():
+            for batch_x, batch_y_status, _ in test_loader:
+                status_logits, _, att_batch = self.model(batch_x.to(DEVICE), return_attention=True)
+                all_preds_list.extend(status_logits.argmax(dim=1).cpu().numpy())
+                all_labels_list.extend(batch_y_status.numpy())
+                if att_batch is not None:
+                    att_sum += att_batch.cpu().numpy().sum(axis=0)
+                    att_count += att_batch.shape[0]
+
+        all_preds = np.array(all_preds_list, dtype=np.int64)
+        all_labels = np.array(all_labels_list, dtype=np.int64)
+        test_accuracy = float((all_preds == all_labels).mean()) if len(all_labels) else 0.0
+        avg_importance = (
+            att_sum / att_count if att_count > 0 else np.ones(N_FEATURES) / N_FEATURES
+        )
+
+        all_class_ids = list(range(NUM_CLASSES))
+        class_names = [IDX_TO_LABEL[i] for i in all_class_ids]
+
+        cm       = confusion_matrix(all_labels, all_preds, labels=all_class_ids)
+        prec_w   = precision_score(all_labels, all_preds, average="weighted", zero_division=0)
+        rec_w    = recall_score(all_labels,    all_preds, average="weighted", zero_division=0)
+        f1_w     = f1_score(all_labels,        all_preds, average="weighted", zero_division=0)
+        prec_per = precision_score(all_labels, all_preds, labels=all_class_ids, average=None, zero_division=0)
+        rec_per  = recall_score(all_labels,    all_preds, labels=all_class_ids, average=None, zero_division=0)
+
+        healthy_idx = LABEL_TO_IDX["Healthy"]
+        tp_h = cm[healthy_idx, healthy_idx]
+        fn_h = cm[healthy_idx, :].sum() - tp_h
+        fp_h = cm[:, healthy_idx].sum() - tp_h
+        tn_h = cm.sum() - tp_h - fn_h - fp_h
+        healthy_specificity = tn_h / (tn_h + fp_h) if (tn_h + fp_h) > 0 else 0.0
+
+        critical_idx = LABEL_TO_IDX["Critical"]
+        overall_crit_recall = rec_per[critical_idx]
+        overfit_gap = train_accuracy - test_accuracy
+
+        print("\n" + "=" * 60)
+        print("  HEARTH AI — Post-Training Evaluation Report")
+        print("=" * 60)
+        print("\n  [Accuracy]")
+        print(f"    Training Accuracy:   {train_accuracy*100:.2f}%")
+        print(f"    Testing  Accuracy:   {test_accuracy*100:.2f}%")
+        print(f"    Overall  Accuracy:   {test_accuracy*100:.2f}%")
+        print(f"    Overfitting Gap:     {overfit_gap*100:+.2f}%  "
+              f"({'minimal' if abs(overfit_gap) < 0.05 else 'moderate' if abs(overfit_gap) < 0.10 else 'significant'})")
+        print("\n  [Weighted Metrics]")
+        print(f"    Weighted F1 Score:   {f1_w:.4f}")
+        print(f"    Weighted Precision:  {prec_w:.4f}")
+        print(f"    Weighted Recall:     {rec_w:.4f}")
+        print("\n  [Per-Class Precision & Recall]")
+        print(f"  {'Class':<12} {'Precision':>10} {'Recall':>10}  Note")
+        print(f"  {'-'*50}")
+        for i, cname in enumerate(class_names):
+            note = ""
+            if prec_per[i] == max(prec_per) and rec_per[i] == max(rec_per):
+                note = "<-- most reliable"
+            elif prec_per[i] == min(prec_per) or rec_per[i] == min(rec_per):
+                note = "<-- least reliable"
+            print(f"  {cname:<12} {prec_per[i]:>10.4f} {rec_per[i]:>10.4f}  {note}")
+        print("\n  [Healthy Class Specificity]")
+        print(f"    Specificity:         {healthy_specificity:.4f}  (TN={tn_h:,}  FP={fp_h:,})")
+        print("\n  [Overall Critical Recall]")
+        print(f"    Critical Recall:     {overall_crit_recall*100:.2f}%  "
+              f"(best across all epochs: {best_recall*100:.2f}%)")
+        print("\n  [Feature Importance]")
+        sorted_feats = sorted(zip(FEATURE_NAMES, avg_importance), key=lambda x: x[1], reverse=True)
+        print(f"  {'Feature':<16} {'Importance':>10}")
+        print(f"  {'-'*30}")
+        for fname, fimp in sorted_feats:
+            print(f"  {fname:<16} {fimp:>10.4f}")
+        print("\n  [False Alarm Rate  (FAR = FP / (FP + TN), per class)]")
+        print(f"  {'Class':<12} {'FAR':>8} {'FP':>8} {'TN':>10}  Interpretation")
+        print(f"  {'-'*58}")
+        for i, cname in enumerate(class_names):
+            tp_i = cm[i, i]
+            fn_i = cm[i, :].sum() - tp_i
+            fp_i = cm[:, i].sum() - tp_i
+            tn_i = cm.sum() - tp_i - fn_i - fp_i
+            far_i = fp_i / (fp_i + tn_i) if (fp_i + tn_i) > 0 else 0.0
+            interp = (
+                "very low false alarm" if far_i < 0.02 else
+                "low false alarm"      if far_i < 0.05 else
+                "moderate false alarm" if far_i < 0.10 else
+                "HIGH false alarm rate"
+            )
+            print(f"  {cname:<12} {far_i:>8.4f} {fp_i:>8,} {tn_i:>10,}  {interp}")
+        print("\n" + "=" * 60)
+        print("  Training Complete!")
+        print("=" * 60)
+
+    def train_from_db(
+        self,
+        max_samples: int = 500_000,
+        epochs: int = DEFAULT_EPOCHS,
+        batch_size: int = DEFAULT_BATCH_SIZE,
+        output_path: Optional[str] = None,
+        sensor_db_path: Optional[str] = None,
+    ):
+        from sklearn.model_selection import train_test_split
+
+        if output_path is not None:
+            self.checkpoint_path = output_path
+
+        print("\n" + "=" * 60)
+        print("  HEARTH AI — Model Training")
+        print("=" * 60)
+        print(f"  Device: {_DEVICE_LABEL.get(DEVICE.type, DEVICE.type)}")
+        print(f"  Batch Size: {batch_size}")
+
+        print("\n[1/4] Loading training data...")
+        all_readings = self._load_training_readings(max_samples, sensor_db_path=sensor_db_path)
+        if not all_readings:
+            print("[ERROR] No data in database. Generate data first.")
+            return
+        if len(all_readings) < 1000:
+            print(f"[ERROR] Insufficient data ({len(all_readings)} readings).")
+            return
+        print(f"       Loaded {len(all_readings):,} readings")
+
+        print("\n[2/4] Building feature matrix with temporal deltas...")
+        X, y_status, y_risk = self._build_training_features(all_readings)
+        print(f"       Features: {X.shape[0]:,} samples × {X.shape[1]} features")
+        unique, counts = np.unique(y_status, return_counts=True)
+        print("       Class distribution:")
+        for idx, cnt in zip(unique, counts):
+            print(f"         {IDX_TO_LABEL[idx]}: {cnt:,} ({cnt/len(y_status)*100:.1f}%)")
+
+        stratify_arg = y_status if (len(unique) > 1 and min(counts) >= 2) else None
+        X_train, X_test, y_status_train, y_status_test, y_risk_train, y_risk_test = train_test_split(
+            X, y_status, y_risk, test_size=0.2, random_state=42, stratify=stratify_arg
+        )
+        X_train, y_status_train, y_risk_train = self._resample_training_split(
+            X_train, y_status_train, y_risk_train
+        )
 
         _pin = DEVICE.type == "cuda"
         train_loader = DataLoader(
@@ -699,7 +760,9 @@ class TabNetEngine:
                 torch.tensor(y_status_train, dtype=torch.long),
                 torch.tensor(y_risk_train,   dtype=torch.float32),
             ),
-            batch_size=batch_size, shuffle=True, pin_memory=_pin, num_workers=0,
+            batch_size=batch_size, shuffle=True,
+            drop_last=len(X_train) > batch_size,
+            pin_memory=_pin, num_workers=0,
         )
         test_loader = DataLoader(
             TensorDataset(
@@ -722,6 +785,7 @@ class TabNetEngine:
 
         print("\n[4/4] Training with Focal Loss...")
         best_recall = 0.0
+        best_crit_f2 = -1.0
 
         for epoch in range(epochs):
             self.model.train()
@@ -741,160 +805,48 @@ class TabNetEngine:
                 total_loss += loss.item()
 
             self.model.eval()
-            all_preds, all_labels = [], []
+            ep_preds, ep_labels = [], []
             with torch.no_grad():
                 for batch_x, batch_y_status, _ in test_loader:
                     status_logits, _, _ = self.model(batch_x.to(DEVICE))
-                    all_preds.extend(status_logits.argmax(dim=1).cpu().numpy())
-                    all_labels.extend(batch_y_status.numpy())
+                    ep_preds.extend(status_logits.argmax(dim=1).cpu().numpy())
+                    ep_labels.extend(batch_y_status.numpy())
 
-            all_preds  = np.array(all_preds)
-            all_labels = np.array(all_labels)
-            accuracy   = (all_preds == all_labels).mean()
+            ep_preds_arr  = np.array(ep_preds)
+            ep_labels_arr = np.array(ep_labels)
+            accuracy      = float((ep_preds_arr == ep_labels_arr).mean())
+            critical_mask = ep_labels_arr == 2
+            pred_crit_mask = ep_preds_arr == 2
+            tp_c = float((critical_mask & pred_crit_mask).sum())
+            critical_recall = tp_c / float(critical_mask.sum()) if critical_mask.sum() > 0 else 0.0
+            critical_prec   = tp_c / float(pred_crit_mask.sum()) if pred_crit_mask.sum() > 0 else 0.0
+            denom_f2 = 4.0 * critical_prec + critical_recall
+            crit_f2 = (5.0 * critical_prec * critical_recall / denom_f2) if denom_f2 > 0 else accuracy
+            avg_loss      = total_loss / max(1, len(train_loader))
 
-            critical_mask   = all_labels == 2
-            critical_recall = (all_preds[critical_mask] == 2).mean() if critical_mask.sum() > 0 else 0.0
-            avg_loss        = total_loss / len(train_loader)
+            best_recall = float(max(best_recall, critical_recall))
 
             if (epoch + 1) % 5 == 0 or epoch == 0:
-                print(f"       Epoch {epoch+1:2d}/{epochs} | Loss: {avg_loss:.4f} | "
-                      f"Acc: {accuracy*100:.1f}% | Critical Recall: {critical_recall*100:.1f}%")
+                print(
+                    f"       Epoch {epoch+1:2d}/{epochs} | Loss: {avg_loss:.4f} | "
+                    f"Acc: {accuracy*100:.1f}% | Crit Rec: {critical_recall*100:.1f}% | "
+                    f"Crit Prec: {critical_prec*100:.1f}% | Crit F2: {crit_f2:.4f}"
+                )
 
-            if critical_recall > best_recall:
-                best_recall = critical_recall
-                self._save({"best_critical_recall": best_recall})
+            if epoch == 0 or crit_f2 > best_crit_f2:
+                best_crit_f2 = float(crit_f2)
+                self._save({
+                    "best_critical_recall": float(critical_recall),
+                    "best_critical_f2":     float(best_crit_f2),
+                })
 
-            scheduler.step(critical_recall)
+            scheduler.step(crit_f2)
 
         self._load()
-        self.is_ready = True
-
-        self.model.eval()
-        train_preds_all, train_labels_all = [], []
-        with torch.no_grad():
-            for batch_x, batch_y_status, _ in train_loader:
-                status_logits, _, _ = self.model(batch_x.to(DEVICE))
-                train_preds_all.extend(status_logits.argmax(dim=1).cpu().numpy())
-                train_labels_all.extend(batch_y_status.numpy())
-        train_preds_arr  = np.array(train_preds_all)
-        train_labels_arr = np.array(train_labels_all)
-        train_accuracy   = (train_preds_arr == train_labels_arr).mean()
-
-        self.model.eval()
-        att_sum   = np.zeros(N_FEATURES, dtype=np.float64)
-        att_count = 0
-        with torch.no_grad():
-            for batch_x, _, _ in test_loader:
-                _, _, att_batch = self.model(batch_x.to(DEVICE), return_attention=True)
-                if att_batch is not None:
-                    att_sum   += att_batch.cpu().numpy().sum(axis=0)
-                    att_count += att_batch.shape[0]
-        feature_names_full = VITALS + ["activity", "delta_hr", "delta_spo2"]
-        if att_count > 0:
-            avg_importance = att_sum / att_count
-        else:
-            avg_importance = np.ones(N_FEATURES) / N_FEATURES
-
-        from sklearn.metrics import (
-            confusion_matrix, classification_report,
-            precision_score, recall_score, f1_score,
-        )
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-
-        class_names = [IDX_TO_LABEL[i] for i in range(NUM_CLASSES)]
-
-        cm       = confusion_matrix(all_labels, all_preds)
-        prec_w   = precision_score(all_labels, all_preds, average="weighted", zero_division=0)
-        rec_w    = recall_score(all_labels,    all_preds, average="weighted", zero_division=0)
-        f1_w     = f1_score(all_labels,        all_preds, average="weighted", zero_division=0)
-
-        prec_per = precision_score(all_labels, all_preds, average=None,       zero_division=0)
-        rec_per  = recall_score(all_labels,    all_preds, average=None,       zero_division=0)
-
-        healthy_idx = LABEL_TO_IDX["Healthy"]
-        tp_h = cm[healthy_idx, healthy_idx]
-        fn_h = cm[healthy_idx, :].sum() - tp_h
-        fp_h = cm[:, healthy_idx].sum() - tp_h
-        tn_h = cm.sum() - tp_h - fn_h - fp_h
-        healthy_specificity = tn_h / (tn_h + fp_h) if (tn_h + fp_h) > 0 else 0.0
-
-        critical_idx    = LABEL_TO_IDX["Critical"]
-        overall_crit_recall = rec_per[critical_idx]
-
-        test_accuracy  = accuracy
-        overfit_gap    = train_accuracy - test_accuracy
-
-        print("\n" + "=" * 60)
-        print("  HEARTH AI — Post-Training Evaluation Report")
-        print("=" * 60)
-
-        print("\n  [Accuracy]")
-        print(f"    Training Accuracy:   {train_accuracy*100:.2f}%")
-        print(f"    Testing  Accuracy:   {test_accuracy*100:.2f}%")
-        print(f"    Overall  Accuracy:   {test_accuracy*100:.2f}%")
-        print(f"    Overfitting Gap:     {overfit_gap*100:+.2f}%  "
-              f"({'minimal' if abs(overfit_gap) < 0.05 else 'moderate' if abs(overfit_gap) < 0.10 else 'significant'})")
-
-        print(f"\n  [Weighted Metrics]")
-        print(f"    Weighted F1 Score:   {f1_w:.4f}")
-        print(f"    Weighted Precision:  {prec_w:.4f}")
-        print(f"    Weighted Recall:     {rec_w:.4f}")
-
-        print(f"\n  [Per-Class Precision & Recall]")
-        print(f"  {'Class':<12} {'Precision':>10} {'Recall':>10}  Note")
-        print(f"  {'-'*50}")
-        for i, cname in enumerate(class_names):
-            note = ""
-            if prec_per[i] == max(prec_per) and rec_per[i] == max(rec_per):
-                note = "<-- most reliable"
-            elif prec_per[i] == min(prec_per) or rec_per[i] == min(rec_per):
-                note = "<-- least reliable"
-            print(f"  {cname:<12} {prec_per[i]:>10.4f} {rec_per[i]:>10.4f}  {note}")
-
-        combined = prec_per + rec_per
-        most_reliable  = class_names[int(np.argmax(combined))]
-        least_reliable = class_names[int(np.argmin(combined))]
-        print(f"\n    Most  Reliable Class: {most_reliable}")
-        print(f"    Least Reliable Class: {least_reliable}")
-
-        print(f"\n  [Healthy Class Specificity]")
-        print(f"    Specificity:         {healthy_specificity:.4f}  "
-              f"(TN={tn_h:,}  FP={fp_h:,})")
-
-        print(f"\n  [Overall Critical Recall]")
-        print(f"    Critical Recall:     {overall_crit_recall*100:.2f}%  "
-              f"(best across all epochs: {best_recall*100:.2f}%)")
-
-        print(f"\n  [Feature Importance]")
-        sorted_feats = sorted(zip(feature_names_full, avg_importance),
-                              key=lambda x: x[1], reverse=True)
-        print(f"  {'Feature':<16} {'Importance':>10}")
-        print(f"  {'-'*30}")
-        for fname, fimp in sorted_feats:
-            print(f"  {fname:<16} {fimp:>10.4f}")
-
-        print(f"\n  [False Alarm Rate  (FAR = FP / (FP + TN), per class)]")
-        print(f"  {'Class':<12} {'FAR':>8} {'FP':>8} {'TN':>10}  Interpretation")
-        print(f"  {'-'*58}")
-        for i, cname in enumerate(class_names):
-            tp_i = cm[i, i]
-            fn_i = cm[i, :].sum() - tp_i
-            fp_i = cm[:, i].sum() - tp_i
-            tn_i = cm.sum() - tp_i - fn_i - fp_i
-            far_i = fp_i / (fp_i + tn_i) if (fp_i + tn_i) > 0 else 0.0
-            interp = (
-                "very low false alarm" if far_i < 0.02 else
-                "low false alarm"      if far_i < 0.05 else
-                "moderate false alarm" if far_i < 0.10 else
-                "HIGH false alarm rate"
-            )
-            print(f"  {cname:<12} {far_i:>8.4f} {fp_i:>8,} {tn_i:>10,}  {interp}")
-
-        print("\n" + "=" * 60)
-        print("  Training Complete!")
-        print("=" * 60)
+        if not self.is_ready or self.model is None:
+            print("[ERROR] Trained Stage-1 checkpoint could not be reloaded.")
+            return
+        self._evaluate_and_report(train_loader, test_loader, best_recall)
 
 
 _engine_instance: Optional[TabNetEngine] = None
@@ -910,19 +862,22 @@ def get_engine() -> TabNetEngine:
     return _engine_instance
 
 
-TRIAGE_SEQ_LEN = 96
-SEQ_LEN        = RING_BUFFER_SIZE
-
-
 if __name__ == "__main__":
     import argparse
+    for _s in (sys.stdout, sys.stderr):
+        if hasattr(_s, "reconfigure"):
+            _s.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Train Hearth Model")
-    parser.add_argument("--epochs",      type=int, default=30)
-    parser.add_argument("--batch-size",  type=int, default=2048)
+    parser.add_argument("--epochs",      type=int, default=DEFAULT_EPOCHS)
+    parser.add_argument("--batch-size",  type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--max-samples", type=int, default=500000)
+    parser.add_argument("--output",      type=str, default=None)
+    parser.add_argument("--sensor-db",   type=str, default=None)
     args = parser.parse_args()
     get_engine().train_from_db(
         max_samples=args.max_samples,
         epochs=args.epochs,
         batch_size=args.batch_size,
+        output_path=args.output,
+        sensor_db_path=args.sensor_db,
     )

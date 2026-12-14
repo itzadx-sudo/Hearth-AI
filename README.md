@@ -4,12 +4,6 @@
 
 > Hearth AI is a demo that runs on synthetic data. It is not a medical device and should not be used for clinical decisions.
 
-## Watch the demo
-
-[![Watch the Hearth AI demo: the live dashboard with patient counts, vital signs, risk leaderboard, and alerts](./docs/images%20%26%20video/hearth-demo-poster.jpg)](./docs/images%20%26%20video/HearthAI%20DEMO.mp4)
-
-**[▶ Watch the full walkthrough](./docs/images%20%26%20video/HearthAI%20DEMO.mp4)** (under a minute, 1080p). It goes from starting the launcher in a terminal, through the landing page and sign-in, to the patient views, live monitor, alerts, and system controls. If GitHub does not play it in the browser, download the file from that page.
-
 ## From a reading to a decision
 
 ### 1. Readings arrive
@@ -26,8 +20,8 @@ The overview counts how many patients fall into each status and averages their v
 
 After seven readings, each patient gets a rolling risk score. The **Risk Leaderboard** ranks the highest scores, and **Live Alerts** raises two kinds of warning:
 
-- **Critical:** the patient has been Critical for three readings in a row, so a single spike does not raise an alert.
-- **Predictive:** the model rates the patient as high risk of becoming Critical in upcoming readings.
+- **Critical:** the patient has been Critical for three readings in a row, so a single spike does not raise an alert (shown with Stage-1 classification confidence as `% conf`).
+- **Predictive:** the Stage-2 risk model estimates a calibrated 48-hour crisis probability of at least 55% (shown as `% risk` alongside the top three driving factors).
 
 ![Hearth AI risk leaderboard and live alerts for simulated patients](./docs/images%20%26%20video/hearth-live-alerts.jpg)
 
@@ -68,7 +62,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-The launcher asks for the patient count (default **50**), tick interval (**2 seconds**), and dashboard port (**8050**). Press Enter to accept each default. It then starts the AI server, simulator, and dashboard, and opens the landing page.
+The launcher asks for the patient count (default **50**), readings per simulated hour (**12**), seconds per simulated day (**2.0**), and dashboard port (**8050**). Press Enter to accept each default. It then starts the AI server, simulator, and dashboard, and opens the landing page.
 
 | Page | Address |
 | --- | --- |
@@ -77,14 +71,14 @@ The launcher asks for the patient count (default **50**), tick interval (**2 sec
 
 Use your chosen port if you changed it. Press **Ctrl+C** in the launcher terminal to stop.
 
-A model checkpoint is bundled. If the runtime checkpoint is missing, the launcher offers to generate data and train a model; see [Training](docs/training.md).
+Both Stage-1 (`hearth_tabnet.pth`) and calibrated Stage-2 (`hearth_risk_tabnet.pth`) checkpoints are committed in the project root and loaded directly from there. If a checkpoint is missing, the launcher offers to generate data and train the models; see [Training](docs/training.md).
 
 ### Signing in
 
 - **Admin:** use the **Admin Mode** button for the demo account (`admin` / `adminpassword`). The server creates it at startup if needed.
 - **Guardian:** sign up, then ask an admin to assign patient IDs to your account. Display names can be edited in the dashboard.
 
-The demo password is public and the dashboard listens on all network interfaces, so run it only on a network you trust.
+The demo password is public; the dashboard binds to `127.0.0.1` by default (override via `HEARTH_DASHBOARD_HOST`), so only expose it on a network you trust.
 
 ## Under the hood
 
@@ -108,4 +102,4 @@ If the model cannot load, the live server falls back to rule-based status scorin
 - [Architecture](docs/architecture.md): files, processes, storage writes, and TCP framing.
 - [Model](docs/model.md): features, model design, risk semantics, and fallback behavior.
 - [Training](docs/training.md): launcher training and standalone retraining commands.
-- [Configuration and runtime data](docs/configuration.md): defaults, environment variables, database locations, and checkpoint precedence.
+- [Configuration and runtime data](docs/configuration.md): defaults, environment variables, database locations, and checkpoint paths.
