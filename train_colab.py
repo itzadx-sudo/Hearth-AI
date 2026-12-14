@@ -13,12 +13,22 @@ from __future__ import annotations
 import argparse
 import os
 import random
+import shutil
 import sys
 import time
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
+
+from config import (
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_EPOCHS,
+    MAX_READINGS_PER_HOUR,
+    RISK_MODEL_BATCH_SIZE,
+    RISK_MODEL_EPOCHS,
+    RISK_MODEL_LR,
+)
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -50,7 +60,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument(
         "--readings-per-hour",
         type=int,
-        default=24,
+        default=MAX_READINGS_PER_HOUR,
         help="Sensor readings per patient per simulated hour (clamped to 1-24).",
     )
     parser.add_argument(
@@ -74,15 +84,20 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="Directory where trained model checkpoints are saved.",
     )
     parser.add_argument(
+        "--install",
+        action="store_true",
+        help="Copy trained checkpoint(s) into Hearth AI's runtime DATA_DIR.",
+    )
+    parser.add_argument(
         "--stage1-epochs",
         type=int,
-        default=30,
+        default=DEFAULT_EPOCHS,
         help="Training epochs for Stage-1 per-reading TabNet.",
     )
     parser.add_argument(
         "--stage1-batch-size",
         type=int,
-        default=2048,
+        default=DEFAULT_BATCH_SIZE,
         help="Batch size for Stage-1 per-reading TabNet.",
     )
     parser.add_argument(
@@ -94,19 +109,19 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument(
         "--stage2-epochs",
         type=int,
-        default=40,
+        default=RISK_MODEL_EPOCHS,
         help="Training epochs for Stage-2 7-day Risk TabNet.",
     )
     parser.add_argument(
         "--stage2-batch-size",
         type=int,
-        default=256,
+        default=RISK_MODEL_BATCH_SIZE,
         help="Batch size for Stage-2 7-day Risk TabNet.",
     )
     parser.add_argument(
         "--stage2-lr",
         type=float,
-        default=0.005,
+        default=RISK_MODEL_LR,
         help="Learning rate for Stage-2 7-day Risk TabNet.",
     )
     parser.add_argument(
@@ -137,6 +152,9 @@ def _remove_sqlite_files(db_path: str) -> None:
 
 
 def main(argv=None) -> int:
+    for _s in (sys.stdout, sys.stderr):
+        if hasattr(_s, "reconfigure"):
+            _s.reconfigure(encoding="utf-8", errors="replace")
     args = parse_args(argv)
     t_start = time.time()
 
@@ -187,9 +205,6 @@ def main(argv=None) -> int:
     print("=" * 64)
 
     from data import generator as data_generator
-    from data import logger as data_logger
-
-    data_logger.SENSOR_DB_PATH = sensor_db
 
     db_exists = os.path.exists(sensor_db) and os.path.getsize(sensor_db) > 0
     if db_exists and (args.reuse_db or args.sensor_db is not None):
@@ -208,6 +223,7 @@ def main(argv=None) -> int:
             num_days=args.days,
             readings_per_hour=readings_per_hour,
             seed=args.seed,
+            sensor_db_path=sensor_db,
         )
         print(f"[DATA] Generation finished in {time.time() - t_gen:.1f}s ({_format_size(sensor_db)})")
 
@@ -224,6 +240,7 @@ def main(argv=None) -> int:
             max_samples=args.stage1_max_samples,
             epochs=args.stage1_epochs,
             batch_size=args.stage1_batch_size,
+            sensor_db_path=sensor_db,
         )
         print(
             f"[STAGE 1] Complete in {time.time() - t_s1:.1f}s "
@@ -247,6 +264,18 @@ def main(argv=None) -> int:
             f"[STAGE 2] Complete in {time.time() - t_s2:.1f}s "
             f"→ {stage2_path} ({_format_size(stage2_path)})"
         )
+
+    if args.install:
+        from paths import _data_path
+        for stage_tag, src_path, fname in (
+            ("stage1", stage1_path, "hearth_tabnet.pth"),
+            ("stage2", stage2_path, "hearth_risk_tabnet.pth"),
+        ):
+            if args.stage in ("both", stage_tag) and os.path.exists(src_path):
+                dst_path = _data_path(fname)
+                if os.path.abspath(src_path) != os.path.abspath(dst_path):
+                    shutil.copy2(src_path, dst_path)
+                    print(f"  [INSTALLED] {fname} → {dst_path}")
 
     elapsed = time.time() - t_start
     print("\n" + "=" * 64)

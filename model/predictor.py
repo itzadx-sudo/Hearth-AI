@@ -2,11 +2,10 @@ from __future__ import annotations
 
 import math
 import os
-import sqlite3
 import sys
 import threading
 from datetime import datetime
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -29,19 +28,14 @@ from config import (
     RISK_MODEL_WEIGHT_DECAY,
     WINDOW_DAYS,
 )
+from constants import VITALS, coerce_activity
 from model.engine import DEVICE, TabNetEngine, derive_severity_vectorized, get_engine
 from model.layers import TabNet
 from paths import _data_path
 
 RISK_CHECKPOINT_PATH = _data_path("hearth_risk_tabnet.pth")
 
-_SEQ_VITALS: List[str] = [
-    "heart_rate",
-    "systolic_bp",
-    "diastolic_bp",
-    "body_temp",
-    "spo2",
-]
+_SEQ_VITALS: List[str] = list(VITALS)
 
 _SEQ_COL_MAP: Dict[str, List[str]] = {
     "heart_rate":   ["avg_heart_rate",  "heart_rate"],
@@ -283,11 +277,23 @@ def _summarize_patient_chunk(df) -> Dict[int, List[dict]]:
         critical_count=("_is_crit", "sum"),
         unhealthy_count=("_is_unh", "sum"),
         total_readings=("_is_crit", "count"),
-        dominant_activity=(
-            "_act_int",
-            lambda s: int(s.value_counts().index[0]) if len(s) > 0 else 0,
-        ),
     ).reset_index()
+
+    # Vectorized dominant_activity without per-group Python Series allocations
+    act_counts = (
+        df.groupby(["patient_id", "sim_date", "_act_int"], sort=False)
+        .size()
+        .reset_index(name="_cnt")
+        .sort_values(["patient_id", "sim_date", "_cnt"], ascending=[True, True, False])
+        .drop_duplicates(["patient_id", "sim_date"])
+        .rename(columns={"_act_int": "dominant_activity"})
+    )
+    agg_df = agg_df.merge(
+        act_counts[["patient_id", "sim_date", "dominant_activity"]],
+        on=["patient_id", "sim_date"],
+        how="left",
+    )
+    agg_df["dominant_activity"] = agg_df["dominant_activity"].fillna(0).astype(np.int32)
 
     per_patient: Dict[int, List[dict]] = {}
     for row in agg_df.to_dict("records"):
@@ -479,15 +485,129 @@ class PredictionEngine:
             result["low_confidence"] = False
         return result
 
-    def run_prediction(self, patient_id) -> Optional[dict]:
-        from data import logger as data_logger
-        window = data_logger.get_rolling_window(patient_id, WINDOW_DAYS)
-        if not window:
-            return {"error": f"No history found for patient {patient_id}."}
-        result = self.run_prediction_with_rows(patient_id, window)
-        if result is None:
-            return {"error": "Prediction engine not ready — train the model first."}
+    def _format_stage2_result(self, risk_prob: float, att_np: Optional[np.ndarray], window_len: int) -> dict:
+        if att_np is not None:
+            top_idx = np.argsort(att_np)[-3:][::-1]
+            top_factors = [self.feature_names[int(i)] for i in top_idx]
+        else:
+            top_factors = self.feature_names[:3]
+
+        low_conf = risk_prob < RISK_CONFIDENCE_THRESHOLD
+        result = {
+            "risk_label":     "HIGH RISK" if risk_prob >= RISK_LABEL_THRESHOLD else "LOW RISK",
+            "risk_score":     round(risk_prob, 4),
+            "model":          "Hearth 7-Day Risk TabNet",
+            "top_factors":    top_factors,
+            "window_days":    window_len,
+            "lookahead_days": LOOKAHEAD_DAYS,
+            "low_confidence": low_conf,
+        }
+        if low_conf:
+            result["note"] = (
+                f"Risk score ({risk_prob:.2f}) is below the confidence threshold "
+                f"({RISK_CONFIDENCE_THRESHOLD}). Treat as indicative only."
+            )
         return result
+
+    def run_predictions_batch(
+        self, patient_windows: Sequence[Tuple[int, List[dict]]]
+    ) -> Dict[int, dict]:
+        """Run risk prediction for multiple patients in a single batched forward pass."""
+        eligible = [
+            (int(pid), rows[-WINDOW_DAYS:])
+            for pid, rows in patient_windows
+            if rows and len(rows) >= WINDOW_DAYS
+        ]
+        if not eligible:
+            return {}
+
+        if self.is_risk_model_ready:
+            vecs = np.stack(
+                [vectorize_window_features(engineer_features_from_window(w)) for _, w in eligible],
+                axis=0,
+            )
+            with self._lock:
+                if not self.is_risk_model_ready:
+                    return {
+                        pid: res
+                        for pid, w in eligible
+                        if (res := self.run_prediction_with_rows(pid, w)) is not None
+                    }
+                x_std = np.clip((vecs - self.scaler_mean) / self.scaler_std, -10.0, 10.0).astype(np.float32)
+                x_tensor = torch.from_numpy(x_std).to(DEVICE)
+                self.risk_model.eval()
+                with torch.no_grad():
+                    _, risk_logits, attention = self.risk_model(x_tensor, return_attention=True)
+                    probs = torch.sigmoid(risk_logits.squeeze(-1)).detach().cpu().numpy()
+                    att_batch = attention.detach().cpu().numpy() if attention is not None else None
+
+            probs = np.atleast_1d(probs)
+            results: Dict[int, dict] = {}
+            for i, (pid, w) in enumerate(eligible):
+                att_i = att_batch[i] if att_batch is not None else None
+                results[pid] = self._format_stage2_result(float(probs[i]), att_i, len(w))
+            return results
+
+        results = {}
+        for pid, w in eligible:
+            res = self.run_prediction_with_rows(pid, w)
+            if res is not None:
+                results[pid] = res
+        return results
+
+    def _build_training_windows(
+        self, db_path: str, max_patients: Optional[int]
+    ) -> Tuple[List[np.ndarray], List[float], List[int], int]:
+        import pandas as pd
+        from data import logger as data_logger
+
+        patient_ids, chunk_iter = data_logger.iter_sensor_patient_chunks(
+            db_path=db_path, chunk_size=25, max_patients=max_patients
+        )
+        if not patient_ids:
+            return [], [], [], 0
+
+        cols = [
+            "patient_id", "sim_date", "heart_rate", "systolic_bp",
+            "diastolic_bp", "body_temp", "spo2", "activity",
+        ]
+        X_list: List[np.ndarray] = []
+        y_list: List[float] = []
+        groups_list: List[int] = []
+        total_days = 0
+
+        for rows in chunk_iter:
+            df_chunk = pd.DataFrame(rows, columns=cols)
+            if df_chunk.empty:
+                continue
+            per_patient_days = _summarize_patient_chunk(df_chunk)
+            for pid, days in per_patient_days.items():
+                days.sort(key=lambda d: d["sim_date"])
+                total_days += len(days)
+                if len(days) < WINDOW_DAYS + LOOKAHEAD_DAYS:
+                    continue
+
+                parsed_dates = [
+                    datetime.strptime(d["sim_date"], "%Y-%m-%d").date()
+                    for d in days
+                ]
+                for i in range(WINDOW_DAYS - 1, len(days) - LOOKAHEAD_DAYS):
+                    window_days = days[i - WINDOW_DAYS + 1 : i + 1]
+                    vec = vectorize_window_features(engineer_features_from_window(window_days))
+
+                    anchor_date = parsed_dates[i]
+                    label = 0.0
+                    for j in range(i + 1, i + 1 + LOOKAHEAD_DAYS):
+                        delta = (parsed_dates[j] - anchor_date).days
+                        if 0 < delta <= LOOKAHEAD_DAYS and days[j]["critical_count"] > 0:
+                            label = 1.0
+                            break
+
+                    X_list.append(vec)
+                    y_list.append(label)
+                    groups_list.append(pid)
+
+        return X_list, y_list, groups_list, total_days
 
     def train_from_db(
         self,
@@ -498,7 +618,6 @@ class PredictionEngine:
         output_path: Optional[str] = None,
         sensor_db_path: Optional[str] = None,
     ) -> Optional[dict]:
-        import pandas as pd
         from sklearn.metrics import (
             average_precision_score,
             confusion_matrix,
@@ -527,70 +646,9 @@ class PredictionEngine:
             return None
 
         print("\n[1/4] Building daily summaries & sliding windows from sensor_data...")
-        conn = sqlite3.connect(db_path)
-        try:
-            pid_rows = conn.execute(
-                "SELECT DISTINCT patient_id FROM sensor_data ORDER BY patient_id ASC"
-            ).fetchall()
-            patient_ids = [int(r[0]) for r in pid_rows]
-            if not patient_ids:
-                print("[ERROR] No readings found in sensor_data.")
-                return None
-            if max_patients is not None and max_patients > 0:
-                patient_ids = patient_ids[:max_patients]
-
-            chunk_size = 25
-            X_list: List[np.ndarray] = []
-            y_list: List[float] = []
-            groups_list: List[int] = []
-            total_days = 0
-
-            for start in range(0, len(patient_ids), chunk_size):
-                chunk_pids = patient_ids[start : start + chunk_size]
-                placeholders = ",".join("?" * len(chunk_pids))
-                df_chunk = pd.read_sql_query(
-                    f"SELECT patient_id, timestamp, sim_date, heart_rate, "
-                    f"systolic_bp, diastolic_bp, body_temp, spo2, activity "
-                    f"FROM sensor_data "
-                    f"WHERE patient_id IN ({placeholders}) "
-                    f"ORDER BY patient_id ASC, timestamp ASC",
-                    conn,
-                    params=chunk_pids,
-                )
-                if df_chunk.empty:
-                    continue
-
-                per_patient_days = _summarize_patient_chunk(df_chunk)
-                for pid, days in per_patient_days.items():
-                    days.sort(key=lambda d: d["sim_date"])
-                    total_days += len(days)
-                    if len(days) < WINDOW_DAYS + LOOKAHEAD_DAYS:
-                        continue
-
-                    parsed_dates = [
-                        datetime.strptime(d["sim_date"], "%Y-%m-%d").date()
-                        for d in days
-                    ]
-
-                    for i in range(WINDOW_DAYS - 1, len(days) - LOOKAHEAD_DAYS):
-                        window_days = days[i - WINDOW_DAYS + 1 : i + 1]
-                        feats = engineer_features_from_window(window_days)
-                        vec = vectorize_window_features(feats)
-
-                        anchor_date = parsed_dates[i]
-                        label = 0.0
-                        for j in range(i + 1, i + 1 + LOOKAHEAD_DAYS):
-                            delta = (parsed_dates[j] - anchor_date).days
-                            if 0 < delta <= LOOKAHEAD_DAYS and days[j]["critical_count"] > 0:
-                                label = 1.0
-                                break
-
-                        X_list.append(vec)
-                        y_list.append(label)
-                        groups_list.append(pid)
-        finally:
-            conn.close()
-
+        X_list, y_list, groups_list, total_days = self._build_training_windows(
+            db_path, max_patients
+        )
         if not X_list:
             print(
                 f"[ERROR] No {WINDOW_DAYS}-day windows with {LOOKAHEAD_DAYS}-day "
@@ -857,11 +915,11 @@ class PredictionEngine:
 
         return final_metrics
 
-    def train(self, **kwargs):
+    def train(self, max_samples: Optional[int] = None, **kwargs):
+        if max_samples is not None:
+            print("[WARN] PredictionEngine.train(max_samples=...) is deprecated; use max_patients instead.")
         return self.train_from_db(**kwargs)
 
-
-PatientPredictor = PredictionEngine  # legacy alias
 
 _predictor_instance: Optional[PredictionEngine] = None
 _predictor_lock = threading.Lock()
@@ -879,6 +937,10 @@ def get_predictor() -> PredictionEngine:
 if __name__ == "__main__":
     import argparse
 
+    for _s in (sys.stdout, sys.stderr):
+        if hasattr(_s, "reconfigure"):
+            _s.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(
         description="Train the Stage-2 7-Day Risk TabNet predictor."
     )
@@ -886,9 +948,13 @@ if __name__ == "__main__":
     parser.add_argument("--batch-size", type=int, default=RISK_MODEL_BATCH_SIZE)
     parser.add_argument("--lr", type=float, default=RISK_MODEL_LR)
     parser.add_argument("--max-patients", type=int, default=None)
+    parser.add_argument("--max-samples", type=int, default=None, help="(Deprecated) ignored; use --max-patients")
     parser.add_argument("--output", type=str, default=None)
     parser.add_argument("--sensor-db", type=str, default=None)
     args = parser.parse_args()
+
+    if args.max_samples is not None:
+        print("[WARN] --max-samples is deprecated for Stage-2 training; use --max-patients instead.")
 
     PredictionEngine(checkpoint_path=args.output).train_from_db(
         epochs=args.epochs,
