@@ -315,7 +315,11 @@ class TabNetEngine:
                 n_a        = int(checkpoint.get("n_a", 32)),
                 n_steps    = int(checkpoint.get("n_steps", 5)),
             ).to(DEVICE)
-            model.load_state_dict(checkpoint["model_state_dict"])
+            state_dict = {
+                k: v for k, v in checkpoint["model_state_dict"].items()
+                if not k.startswith("initial_embedding.")
+            }
+            model.load_state_dict(state_dict)
             model.eval()
 
             with torch.no_grad():
@@ -761,7 +765,9 @@ class TabNetEngine:
                 torch.tensor(y_status_train, dtype=torch.long),
                 torch.tensor(y_risk_train,   dtype=torch.float32),
             ),
-            batch_size=batch_size, shuffle=True, pin_memory=_pin, num_workers=0,
+            batch_size=batch_size, shuffle=True,
+            drop_last=len(X_train) > batch_size,
+            pin_memory=_pin, num_workers=0,
         )
         test_loader = DataLoader(
             TensorDataset(

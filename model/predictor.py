@@ -378,7 +378,11 @@ class PredictionEngine:
                 gamma=1.5,
                 virtual_batch_size=128,
             ).to(DEVICE)
-            model.load_state_dict(checkpoint["model_state_dict"])
+            state_dict = {
+                k: v for k, v in checkpoint["model_state_dict"].items()
+                if not k.startswith("initial_embedding.")
+            }
+            model.load_state_dict(state_dict)
             model.eval()
 
             with torch.no_grad():
@@ -647,6 +651,7 @@ class PredictionEngine:
             ),
             batch_size=batch_size,
             shuffle=True,
+            drop_last=len(X_train_scaled) > batch_size,
             pin_memory=_pin,
             num_workers=0,
         )
@@ -665,7 +670,7 @@ class PredictionEngine:
         vbatch = 128
         model = TabNet(
             input_dim=len(RISK_FEATURE_NAMES),
-            output_dim=2,
+            output_dim=0,
             n_d=32,
             n_a=32,
             n_steps=4,
@@ -753,7 +758,7 @@ class PredictionEngine:
                 checkpoint = {
                     "model_state_dict": model.state_dict(),
                     "input_dim":        len(RISK_FEATURE_NAMES),
-                    "output_dim":       2,
+                    "output_dim":       0,
                     "n_d":              32,
                     "n_a":              32,
                     "n_steps":          4,
