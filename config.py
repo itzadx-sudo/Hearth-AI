@@ -5,7 +5,7 @@ SERVER_HOST         = "127.0.0.1"
 SERVER_PORT         = 65432
 DEVICE_ADAPTER_PORT = 65431
 DASHBOARD_PORT      = 8050
-MAX_MSG_BYTES       = 128 * 1024 * 1024  # 128 MB hard cap on incoming TCP frames
+MAX_MSG_BYTES       = 64 * 1024 * 1024   # 64 MB hard cap on incoming TCP frames
 
 # simulation defaults
 DEFAULT_READINGS_PER_HOUR = 12   # readings per patient per simulated hour (1-24)
@@ -47,12 +47,6 @@ RING_BUFFER_SIZE = 10   # per-patient rolling window depth for NaN imputation
 # alert queue & debounce
 MAX_ALERTS         = 100  # in-memory alert queue capacity
 DEBOUNCE_THRESHOLD = 3    # consecutive critical ticks required before firing alert
-
-# sudden-change detection (day-over-day deltas)
-HR_CHANGE_THRESHOLD     = 20
-SPO2_CHANGE_THRESHOLD   = 5
-TEMP_CHANGE_THRESHOLD   = 1.0
-SYS_BP_CHANGE_THRESHOLD = 25
 
 # 7-day risk predictor
 WINDOW_DAYS               = 7
