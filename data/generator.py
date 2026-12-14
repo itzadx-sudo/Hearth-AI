@@ -1,16 +1,15 @@
 
-import csv
 import math
 import os
 import random
-import sqlite3
 import sys
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from constants import news2_score
+from config import EXERTION_BIAS_HR, EXERTION_BIAS_SBP
+from constants import classify_severity
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -36,13 +35,6 @@ def get_exertional_bias(age: int) -> Dict[str, float]:
     }
 
 
-EXERTION_BIAS = {
-    "heart_rate": 15.0,
-    "systolic_bp": 15.0,
-}
-
-
-
 _PROFILE_WEIGHTS = [
     ("independent", 0.30),
     ("managed",     0.50),
@@ -57,10 +49,7 @@ _VITALS = {
         "temp_base": (36.0, 37.2),
         "spo2_base": (95, 99),
         "age_range": (65, 75),
-        "active_prob":    0.25,
         "unhealthy_prob": 0.010,
-        "critical_prob":  0.0001,
-        "hr_active_boost":   (8, 20),
         "sbp_active_boost":  (12, 25),
         "dbp_active_boost":  (2, 8),
     },
@@ -71,10 +60,7 @@ _VITALS = {
         "temp_base": (36.0, 37.2),
         "spo2_base": (93, 97),
         "age_range": (70, 82),
-        "active_prob":    0.12,
         "unhealthy_prob": 0.050,
-        "critical_prob":  0.0005,
-        "hr_active_boost":  (5, 15),
         "sbp_active_boost": (8, 20),
         "dbp_active_boost": (2, 6),
     },
@@ -85,10 +71,7 @@ _VITALS = {
         "temp_base": (35.8, 36.9),
         "spo2_base": (91, 95),
         "age_range": (78, 95),
-        "active_prob":    0.08,
         "unhealthy_prob": 0.150,
-        "critical_prob":  0.002,
-        "hr_active_boost":  (3, 10),
         "sbp_active_boost": (8, 18),
         "dbp_active_boost": (1, 5),
     },
@@ -116,24 +99,12 @@ _CRITICAL_EVENTS = [
 
 def _sample_status(hr: float, sbp: float, spo2: float, temp: float,
                    is_active: bool = False) -> str:
-    score, max_single = news2_score(
-        hr, sbp, temp, spo2, is_active=is_active,
-        exertion_bias_hr=EXERTION_BIAS["heart_rate"],
-        exertion_bias_sbp=EXERTION_BIAS["systolic_bp"]
+    return classify_severity(
+        hr, sbp, temp, spo2,
+        is_active=is_active,
+        exertion_bias_hr=EXERTION_BIAS_HR,
+        exertion_bias_sbp=EXERTION_BIAS_SBP,
     )
-    
-    if score >= 5 or max_single >= 3:
-        return "Critical"
-    if score >= 2:
-        return "Unhealthy"
-
-    # catch tachycardia + low BP combo that NEWS2 misses in elderly
-    eff_hr  = max(hr  - EXERTION_BIAS["heart_rate"], 25.0) if is_active else hr
-    eff_sbp = max(sbp - EXERTION_BIAS["systolic_bp"], 50.0) if is_active else sbp
-    if eff_hr > 100 and eff_sbp < 110:
-        return "Critical"
-
-    return "Healthy"
 
 
 
@@ -149,14 +120,19 @@ def _base_vitals(profile: str) -> Dict[str, float]:
     }
 
 
-# BP and HR naturally rise during the day, dip at night
+# Precomputed 24-hour circadian offsets (BP and HR rise by day, dip at night)
+_CIRCADIAN_TABLE: Tuple[Dict[str, float], ...] = tuple(
+    {
+        "sbp":  8.0 * math.sin((h - 6) / 24.0 * 2 * math.pi) - 4.0 * math.cos((h - 6) / 24.0 * 2 * math.pi),
+        "hr":   5.0 * math.sin((h - 6) / 24.0 * 2 * math.pi) - 2.5 * math.cos((h - 6) / 24.0 * 2 * math.pi),
+        "temp": 0.35 * math.sin((h - 5) / 24.0 * 2 * math.pi),
+    }
+    for h in range(24)
+)
+
+
 def _circadian_offset(hour: int) -> Dict[str, float]:
-    t_norm = (hour - 6) / 24.0 * 2 * math.pi
-    sbp_offset = 8.0 * math.sin(t_norm) - 4.0 * math.cos(t_norm)
-    hr_offset  = 5.0 * math.sin(t_norm) - 2.5 * math.cos(t_norm)
-    t_temp = (hour - 5) / 24.0 * 2 * math.pi
-    temp_offset = 0.35 * math.sin(t_temp)
-    return {"sbp": sbp_offset, "hr": hr_offset, "temp": temp_offset}
+    return _CIRCADIAN_TABLE[hour % 24]
 
 
 _ACTIVITY_WEIGHTS = {
@@ -247,7 +223,7 @@ def _unhealthy_reading(profile: str, base: dict) -> dict:
         if random.random() < 0.5:
             sbp = sbp + random.uniform(8, 18)
     elif trigger == "bp_spike":
-        sbp = random.uniform(101, 135)
+        sbp = random.uniform(165, 215)
         dbp = dbp + random.uniform(6, 14)
     elif trigger == "mild_hypoxia":
         spo2 = random.uniform(92, 95)
@@ -389,12 +365,15 @@ class PatientTrajectory:
         self.prodrome_days_left = 0
         self.crisis_slot: Optional[int] = None
         self.cooldown_days = 0
+        self._day_base: Dict[str, float] = self.base
+        self._day_sev: float = 0.0
 
     def begin_day(self, readings_per_day: int):
         """Advance multi-day trajectory state by one simulated day."""
         self.crisis_slot = None
         if self.cooldown_days > 0:
             self.cooldown_days -= 1
+            self._day_base, self._day_sev = self._effective_base()
             return
 
         if self.prodrome_kind is not None:
@@ -406,6 +385,7 @@ class PatientTrajectory:
                 self.prodrome_kind = None
                 self.prodrome_total_days = 0
                 self.cooldown_days = 1
+            self._day_base, self._day_sev = self._effective_base()
             return
 
         # decide whether a new crisis sequence begins today
@@ -420,6 +400,7 @@ class PatientTrajectory:
                 self.crisis_slot = random.randint(0, max(0, readings_per_day - 1))
                 self.crit_event = random.choice(_CRITICAL_EVENTS)
                 self.cooldown_days = 1
+        self._day_base, self._day_sev = self._effective_base()
 
     def _effective_base(self) -> Tuple[dict, float]:
         """Return baseline shifted into a pre-critical (Unhealthy) warning zone."""
@@ -453,7 +434,7 @@ class PatientTrajectory:
 
     def sample_slot(self, hour: int, slot_idx: int) -> dict:
         v = _VITALS[self.profile]
-        eff_base, prodrome_sev = self._effective_base()
+        eff_base, prodrome_sev = self._day_base, self._day_sev
 
         if self.crit_left > 0:
             raw = _critical_reading(eff_base, event=self.crit_event)
@@ -475,24 +456,34 @@ class PatientTrajectory:
 
         return raw
 
-    def generate_day(self, sim_date: datetime, readings_per_hour: int) -> List[dict]:
+    def generate_day(
+        self,
+        sim_date: datetime,
+        readings_per_hour: int,
+        slot_timestamps: Optional[List[Tuple[int, str]]] = None,
+    ) -> List[dict]:
         """Generate all N = readings_per_hour * 24 readings for one simulated day."""
         readings_per_day = readings_per_hour * 24
-        interval = timedelta(minutes=60.0 / readings_per_hour)
         self.begin_day(readings_per_day)
 
-        day_start = sim_date.replace(hour=0, minute=0, second=0, microsecond=0)
+        if slot_timestamps is None:
+            interval = timedelta(minutes=60.0 / readings_per_hour)
+            day_start = sim_date.replace(hour=0, minute=0, second=0, microsecond=0)
+            slot_timestamps = [
+                ((day_start + slot * interval).hour, (day_start + slot * interval).strftime("%Y-%m-%d %H:%M:%S"))
+                for slot in range(readings_per_day)
+            ]
+
         readings = []
-        for slot in range(readings_per_day):
-            ts_dt = day_start + slot * interval
-            raw = self.sample_slot(ts_dt.hour, slot)
+        for slot, (hour, ts_str) in enumerate(slot_timestamps):
+            raw = self.sample_slot(hour, slot)
             dropped = inject_sensor_dropout(raw, self.noise_rng)
             hr = dropped["hr"]
             temp = dropped["temp"]
             spo2 = dropped["spo2"]
             readings.append({
                 "patient_id":   self.patient_id,
-                "timestamp":    ts_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "timestamp":    ts_str,
                 "heart_rate":   None if (isinstance(hr, float) and math.isnan(hr)) else hr,
                 "systolic_bp":  dropped["sbp"],
                 "diastolic_bp": dropped["dbp"],
@@ -505,14 +496,25 @@ class PatientTrajectory:
 
 
 def _generate_patient_chunk(args):
-    patient_ids, profiles_chunk, num_days, readings_per_hour, seed_offset = args
+    patient_ids, profiles_chunk, num_days, readings_per_hour, seed_offset, base_seed = args
 
-    random.seed(42 + seed_offset)
-    np.random.seed(42 + seed_offset)
+    random.seed(base_seed + seed_offset)
+    np.random.seed(base_seed + seed_offset)
 
     readings_per_day = readings_per_hour * 24
     interval = timedelta(minutes=60.0 / readings_per_hour)
     start_dt = datetime(2024, 1, 1, 0, 0, 0)
+
+    # Precompute timestamp strings once for the chunk
+    day_slot_meta = []
+    cur = start_dt
+    for _day in range(num_days):
+        slots = []
+        for _slot in range(readings_per_day):
+            ts = cur.strftime("%Y-%m-%d %H:%M:%S")
+            slots.append((cur.hour, ts, ts[:10]))
+            cur += interval
+        day_slot_meta.append(slots)
 
     batch = []
     counts = {"Healthy": 0, "Unhealthy": 0, "Critical": 0}
@@ -521,22 +523,18 @@ def _generate_patient_chunk(args):
         traj = PatientTrajectory(
             patient_id=patient_id,
             profile=profile,
-            seed=1337 + seed_offset + patient_id,
+            seed=base_seed * 31 + seed_offset + patient_id,
         )
-        patient_time = start_dt
 
-        for _day in range(num_days):
+        for slots in day_slot_meta:
             traj.begin_day(readings_per_day)
-            for slot in range(readings_per_day):
-                hour = patient_time.hour
-                reading = traj.sample_slot(hour, slot)
+            for slot_idx, (hour, ts, sim_date) in enumerate(slots):
+                reading = traj.sample_slot(hour, slot_idx)
                 counts[reading["status"]] = counts.get(reading["status"], 0) + 1
 
-                ts = patient_time.strftime("%Y-%m-%d %H:%M:%S")
                 reading_with_nan = inject_sensor_dropout(reading, traj.noise_rng)
-
                 batch.append((
-                    patient_id, ts, ts[:10],
+                    patient_id, ts, sim_date,
                     reading_with_nan["hr"],
                     reading_with_nan["sbp"],
                     reading_with_nan["dbp"],
@@ -544,23 +542,28 @@ def _generate_patient_chunk(args):
                     reading_with_nan["spo2"],
                     reading_with_nan["activity"],
                 ))
-                patient_time += interval
 
     return batch, counts
 
 
-
-def generate_to_db(num_patients: int, num_days: int, readings_per_hour: int = 15,
-                   batch_size: int = 10_000, seed: int = 42):
+def generate_to_db(
+    num_patients: int,
+    num_days: int,
+    readings_per_hour: int = 15,
+    seed: int = 42,
+    sensor_db_path: Optional[str] = None,
+    overwrite: bool = True,
+):
     from multiprocessing import Pool
     from data import logger as _dl
 
+    target_db = sensor_db_path or _dl.SENSOR_DB_PATH
     readings_per_day = readings_per_hour * 24
     total = num_patients * num_days * readings_per_day
     print(f"\nGenerating {total:,} records "
           f"({num_patients} patients × {num_days} days "
           f"× {readings_per_hour} rdgs/hr)  …")
-    print(f"[INFO] Tanaka Formula enabled for age-based exertion modeling")
+    print("[INFO] Tanaka Formula enabled for age-based exertion modeling")
     print(f"[INFO] Random seed: {seed} "
           f"({'training' if seed == 42 else 'testing / custom'})")
     print(f"[INFO] Sensor dropouts injected as NaN: HR={HR_DROPOUT*100:.0f}%, "
@@ -568,7 +571,6 @@ def generate_to_db(num_patients: int, num_days: int, readings_per_hour: int = 15
 
     random.seed(seed)
     np.random.seed(seed)
-    _dl.ensure_sensor_db(_dl.SENSOR_DB_PATH)
 
     profile_names = [n for n, _ in _PROFILE_WEIGHTS]
     profile_wts = [w for _, w in _PROFILE_WEIGHTS]
@@ -581,131 +583,56 @@ def generate_to_db(num_patients: int, num_days: int, readings_per_hour: int = 15
         (
             patient_ids[i: i + chunk_size],
             profiles[i: i + chunk_size],
-            num_days, readings_per_hour, i,
+            num_days, readings_per_hour, i, seed,
         )
         for i in range(0, num_patients, chunk_size)
     ]
     print(f"[INFO] {n_workers} CPU cores | {len(chunks)} chunks | "
           f"≤{chunk_size} patients each\n")
 
-    _INSERT_SQL = (
-        "INSERT INTO sensor_data "
-        "(patient_id, timestamp, sim_date, heart_rate, systolic_bp, "
-        "diastolic_bp, body_temp, spo2, activity) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    )
-
-    conn = sqlite3.connect(_dl.SENSOR_DB_PATH)
-    conn.execute("PRAGMA synchronous=OFF")
-    conn.execute("PRAGMA journal_mode=MEMORY")
-    conn.execute("PRAGMA temp_store=MEMORY")
-    conn.execute("PRAGMA cache_size=-64000")
-    # Drop secondary indexes during bulk insert, rebuild once at the end
-    conn.execute("DROP INDEX IF EXISTS idx_sensor_sim_date")
-    conn.execute("DROP INDEX IF EXISTS idx_sensor_patient_id")
-    conn.commit()
-
-    total_written = 0
     all_counts = {"Healthy": 0, "Unhealthy": 0, "Critical": 0}
+    written_so_far = 0
 
-    try:
-        with Pool(processes=n_workers) as pool:
-            for chunk_idx, (rows, counts) in enumerate(
-                    pool.imap_unordered(_generate_patient_chunk, chunks)):
-                conn.executemany(_INSERT_SQL, rows)
-                conn.commit()
-                total_written += len(rows)
-                for k in counts:
-                    all_counts[k] = all_counts.get(k, 0) + counts[k]
-
+    def _chunk_rows():
+        nonlocal written_so_far
+        if len(chunks) == 1 or n_workers == 1:
+            for chunk_idx, chunk in enumerate(chunks):
+                rows, counts = _generate_patient_chunk(chunk)
+                written_so_far += len(rows)
+                for k, v in counts.items():
+                    all_counts[k] = all_counts.get(k, 0) + v
                 pct = (chunk_idx + 1) / len(chunks) * 100
                 print(f"  [{pct:5.1f}%] Chunk {chunk_idx+1}/{len(chunks)} | "
-                      f"{total_written:>12,} records written", flush=True)
+                      f"{written_so_far:>12,} records written", flush=True)
+                yield rows
+            return
 
-        print("\n  Building SQLite indexes...", flush=True)
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_sensor_sim_date ON sensor_data(sim_date)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_sensor_patient_id ON sensor_data(patient_id)"
-        )
-        conn.commit()
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-    finally:
-        conn.close()
+        with Pool(processes=n_workers) as pool:
+            for chunk_idx, (rows, counts) in enumerate(
+                pool.imap_unordered(_generate_patient_chunk, chunks)
+            ):
+                written_so_far += len(rows)
+                for k, v in counts.items():
+                    all_counts[k] = all_counts.get(k, 0) + v
+                pct = (chunk_idx + 1) / len(chunks) * 100
+                print(f"  [{pct:5.1f}%] Chunk {chunk_idx+1}/{len(chunks)} | "
+                      f"{written_so_far:>12,} records written", flush=True)
+                yield rows
 
-    print(f"\n[OK] {total_written:,} records written to hearth_sensor.db")
-    print(f"[INFO] NaN values injected for sensor dropout simulation\n")
+    total_written = _dl.bulk_write_sensor_rows(
+        target_db, _chunk_rows(), overwrite=overwrite
+    )
+
+    print(f"\n[OK] {total_written:,} records written to {os.path.basename(target_db)}")
+    print("[INFO] NaN values injected for sensor dropout simulation\n")
 
     total_r = sum(all_counts.values())
-    print(f"  Label Distribution (NEWS2):")
+    print("  Label Distribution (NEWS2):")
     for status in ("Healthy", "Unhealthy", "Critical"):
         c = all_counts.get(status, 0)
         pct = c / total_r * 100 if total_r > 0 else 0
         bar = "█" * int(pct / 2)
         print(f"  {status:<10}: {c:>12,} ({pct:5.2f}%) {bar}")
-
-
-
-def generate_classifier_csv(num_records: int,
-                            filename: str = "classifier_training_data.csv"):
-    print(f"\n[INFO] Generating {num_records:,} readings with Tanaka Formula …")
-    print(f"[INFO] NaN dropouts: HR={HR_DROPOUT*100:.0f}%, SpO2={SPO2_DROPOUT*100:.0f}%, "
-          f"Temp={TEMP_DROPOUT*100:.0f}%")
-
-    noise_rng = random.Random(1337)
-    profile_names = [n for n, _ in _PROFILE_WEIGHTS]
-    profile_wts = [w for _, w in _PROFILE_WEIGHTS]
-
-    rows = []
-    counts = {"Healthy": 0, "Unhealthy": 0, "Critical": 0}
-
-    for i in range(num_records):
-        profile = random.choices(profile_names, weights=profile_wts, k=1)[0]
-        base = _base_vitals(profile)
-        v = _VITALS[profile]
-        rand = random.random()
-        hour = random.randint(0, 23)
-
-        if rand < v["critical_prob"]:
-            reading = _critical_reading(base)
-        elif rand < v["unhealthy_prob"]:
-            reading = _unhealthy_reading(profile, base)
-        else:
-            reading = _healthy_reading(profile, base, hour)
-
-        counts[reading["status"]] = counts.get(reading["status"], 0) + 1
-
-        reading_with_nan = inject_sensor_dropout(reading, noise_rng)
-
-        rows.append({
-            "patient_id": (i // 48) + 1,
-            "heart_rate": reading_with_nan["hr"],
-            "systolic_bp": reading_with_nan["sbp"],
-            "diastolic_bp": reading_with_nan["dbp"],
-            "body_temp": reading_with_nan["temp"],
-            "spo2": reading_with_nan["spo2"],
-            "activity": reading_with_nan["activity"],
-            "age": reading_with_nan.get("age", 75),
-            "status": reading["status"],
-        })
-
-    headers = ["patient_id", "heart_rate", "systolic_bp", "diastolic_bp",
-               "body_temp", "spo2", "activity", "age", "status"]
-    with open(filename, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=headers)
-        writer.writeheader()
-        writer.writerows(rows)
-
-    print(f"[OK] {num_records:,} records → {filename}")
-    total_r = sum(counts.values())
-    print(f"\n  Label Distribution (NEWS2-validated):")
-    for status in ("Healthy", "Unhealthy", "Critical"):
-        c = counts.get(status, 0)
-        pct = c / total_r * 100 if total_r > 0 else 0
-        bar = "█" * int(pct / 2)
-        print(f"  {status:<10}: {c:>8,} ({pct:5.2f}%) {bar}")
 
 
 
@@ -725,7 +652,9 @@ def _prompt_int(prompt: str, default: int, lo: int, hi: int) -> int:
 
 
 if __name__ == "__main__":
-    from data import logger as _dl
+    for _s in (sys.stdout, sys.stderr):
+        if hasattr(_s, "reconfigure"):
+            _s.reconfigure(encoding="utf-8", errors="replace")
 
     print("=" * 58)
     print("  Hearth AI — Data Generator (Tanaka Formula + NaN Dropout)")
@@ -772,12 +701,12 @@ if __name__ == "__main__":
     except (EOFError, KeyboardInterrupt):
         sys.exit(0)
 
-    orig_path = _dl.SENSOR_DB_PATH
-    _dl.SENSOR_DB_PATH = db_path
     try:
-        generate_to_db(num_patients, num_days, readings_per_hour)
+        generate_to_db(
+            num_patients, num_days, readings_per_hour,
+            seed=42 if is_training else 99,
+            sensor_db_path=db_path,
+        )
         print(f"\n[OK] {label} dataset ready → {db_name}")
     except Exception as exc:
         print(f"[ERROR] Generation failed: {exc}")
-    finally:
-        _dl.SENSOR_DB_PATH = orig_path

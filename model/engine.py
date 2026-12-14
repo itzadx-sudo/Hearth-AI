@@ -12,13 +12,13 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 import sys
 from paths import _data_path
-from constants import news2_score
 from config import (EXERTION_BIAS_HR, EXERTION_BIAS_SBP, RING_BUFFER_SIZE,
                     DEFAULT_EPOCHS, DEFAULT_BATCH_SIZE, DEFAULT_LR,
                     DEFAULT_WEIGHT_DECAY, RISK_LABEL_THRESHOLD,
-                    LOW_CONFIDENCE_THRESHOLD, LOOKAHEAD_DAYS)
-from constants import (VITALS, N_VITALS, N_FEATURES, VITAL_BOUNDS,
-                       LABEL_TO_IDX, IDX_TO_LABEL, NUM_CLASSES, CLINICAL_MEDIANS)
+                    LOW_CONFIDENCE_THRESHOLD, LOOKAHEAD_DAYS, WINDOW_DAYS)
+from constants import (VITALS, N_VITALS, FEATURE_NAMES, N_FEATURES, VITAL_BOUNDS,
+                       LABEL_TO_IDX, IDX_TO_LABEL, NUM_CLASSES, CLINICAL_MEDIANS,
+                       news2_score, classify_severity, coerce_activity)
 from .layers import (FocalLoss, GhostBatchNorm, GLUBlock,
                      AttentiveTransformer, FeatureTransformer, TabNet)
 
@@ -153,106 +153,82 @@ class DeviceRingBuffer:
 def derive_severity(reading: dict) -> str:
     def _f(key):
         v = reading.get(key)
-        if v is None: return None
+        if v is None:
+            return None
         try:
             fv = float(v)
             return None if math.isnan(fv) else fv
         except (TypeError, ValueError):
             return None
 
-    hr   = _f("heart_rate")  or CLINICAL_MEDIANS["heart_rate"]
-    sbp  = _f("systolic_bp") or CLINICAL_MEDIANS["systolic_bp"]
-    temp = _f("body_temp")   or CLINICAL_MEDIANS["body_temp"]
-    spo2 = _f("spo2")        or CLINICAL_MEDIANS["spo2"]
-    act  = reading.get("activity", 0)
-    if isinstance(act, str):
-        is_active = act.strip().lower() == "active"
-    else:
-        is_active = isinstance(act, (int, float)) and act >= 3
+    hr_v   = _f("heart_rate")
+    sbp_v  = _f("systolic_bp")
+    temp_v = _f("body_temp")
+    spo2_v = _f("spo2")
+    hr   = hr_v   if hr_v   is not None else CLINICAL_MEDIANS["heart_rate"]
+    sbp  = sbp_v  if sbp_v  is not None else CLINICAL_MEDIANS["systolic_bp"]
+    temp = temp_v if temp_v is not None else CLINICAL_MEDIANS["body_temp"]
+    spo2 = spo2_v if spo2_v is not None else CLINICAL_MEDIANS["spo2"]
+    is_active = coerce_activity(reading.get("activity", 0)) >= 3
 
-    score, max_single = news2_score(hr, sbp, temp, spo2, is_active)
-    
-    if score >= 5 or max_single >= 3:
-        base_label = "Critical"
-    elif score >= 2:
-        base_label = "Unhealthy"
-    else:
-        base_label = "Healthy"
-
-    # tachycardia + hypotension pattern: only escalate when base is Unhealthy
-    eff_hr  = max(hr  - EXERTION_BIAS_HR,  25.0) if is_active else hr
-    eff_sbp = max(sbp - EXERTION_BIAS_SBP, 50.0) if is_active else sbp
-    if base_label == "Unhealthy" and eff_hr > 90 and eff_sbp < 110:
-        return "Critical"
-    return base_label
+    return classify_severity(
+        hr, sbp, temp, spo2,
+        is_active=is_active,
+        exertion_bias_hr=EXERTION_BIAS_HR,
+        exertion_bias_sbp=EXERTION_BIAS_SBP,
+    )
 
 
 def derive_severity_vectorized(df) -> "pd.Series":
-    import pandas as pd
-
     def _col(name):
         if name in df.columns:
-            return pd.to_numeric(df[name], errors="coerce").fillna(CLINICAL_MEDIANS.get(name, 0))
-        return pd.Series(CLINICAL_MEDIANS.get(name, 0), index=df.index)
+            return pd.to_numeric(df[name], errors="coerce").fillna(CLINICAL_MEDIANS.get(name, 0.0)).to_numpy(dtype=np.float64)
+        return np.full(len(df), CLINICAL_MEDIANS.get(name, 0.0), dtype=np.float64)
 
     hr   = _col("heart_rate")
     sbp  = _col("systolic_bp")
     temp = _col("body_temp")
     spo2 = _col("spo2")
 
-    act_raw   = df.get("activity", pd.Series(0, index=df.index))
-    act_numeric = pd.to_numeric(act_raw, errors="coerce").fillna(0)
-    act_str     = act_raw.astype(str).str.strip().str.lower()
-    is_active = (act_numeric >= 3) | (act_str == "active")
+    act_raw = df["activity"] if "activity" in df.columns else pd.Series(0, index=df.index)
+    act_numeric = pd.to_numeric(act_raw, errors="coerce").fillna(0).to_numpy(dtype=np.float64)
+    act_str = act_raw.astype(str).str.strip().str.lower().to_numpy()
+    is_active = (act_numeric >= 3) | (act_str == "active") | (act_str == "walking") | (act_str == "vigorous") | (act_str == "intense")
 
-    eff_hr  = np.where(is_active, hr  - EXERTION_BIAS_HR,  hr ).clip(25, 220)
-    eff_sbp = np.where(is_active, sbp - EXERTION_BIAS_SBP, sbp).clip(50, 280)
+    eff_hr  = np.where(is_active, np.maximum(hr  - EXERTION_BIAS_HR,  25.0), hr)
+    eff_sbp = np.where(is_active, np.maximum(sbp - EXERTION_BIAS_SBP, 50.0), sbp)
 
-    def _hr_score(h):
-        s = np.zeros(len(df), dtype=int)
-        s = np.where((h <= 40) | (h >= 131), 3, s)
-        s = np.where((h >= 111) & (h <= 130), 2, s)
-        s = np.where(((h >= 41) & (h <= 50)) | ((h >= 91) & (h <= 110)), 1, s)
-        return s
+    s_hr = np.where(
+        (eff_hr <= 40.0) | (eff_hr > 130.0), 3,
+        np.where(eff_hr > 110.0, 2,
+                 np.where((eff_hr <= 50.0) | (eff_hr > 90.0), 1, 0))
+    )
+    s_sbp = np.where(
+        (eff_sbp <= 90.0) | (eff_sbp >= 220.0), 3,
+        np.where(eff_sbp <= 100.0, 2,
+                 np.where(eff_sbp <= 110.0, 1, 0))
+    )
+    s_spo2 = np.where(
+        spo2 <= 91.0, 3,
+        np.where(spo2 <= 93.0, 2,
+                 np.where(spo2 <= 95.0, 1, 0))
+    )
+    s_temp = np.where(
+        temp <= 35.0, 3,
+        np.where(temp > 39.0, 2,
+                 np.where((temp <= 36.0) | (temp > 38.0), 1, 0))
+    )
 
-    def _sbp_score(b):
-        s = np.zeros(len(df), dtype=int)
-        s = np.where((b <= 90) | (b >= 220), 3, s)
-        s = np.where((b >= 91) & (b <= 100),  2, s)
-        s = np.where((b >= 101) & (b <= 110), 1, s)
-        return s
+    total = s_hr + s_sbp + s_spo2 + s_temp
+    max_single = np.maximum.reduce([s_hr, s_sbp, s_spo2, s_temp])
 
-    def _spo2_score(o):
-        s = np.zeros(len(df), dtype=int)
-        s = np.where(o <= 91, 3, s)
-        s = np.where((o >= 92) & (o <= 93), 2, s)
-        s = np.where((o >= 94) & (o <= 95), 1, s)
-        return s
-
-    def _temp_score(t):
-        s = np.zeros(len(df), dtype=int)
-        s = np.where(t <= 35.0, 3, s)
-        s = np.where((t >= 35.1) & (t <= 36.0), 1, s)
-        s = np.where((t >= 38.1) & (t <= 39.0), 1, s)
-        s = np.where(t >= 39.1, 2, s)
-        return s
-
-    total      = _hr_score(eff_hr) + _sbp_score(eff_sbp) + _spo2_score(spo2) + _temp_score(temp)
-    max_single = np.maximum.reduce([_hr_score(eff_hr), _sbp_score(eff_sbp),
-                                    _spo2_score(spo2), _temp_score(temp)])
-
-    base_label = pd.Series(np.where(
+    base_label = np.where(
         (total >= 5) | (max_single >= 3), "Critical",
         np.where(total >= 2, "Unhealthy", "Healthy")
-    ), index=df.index)
-
-    eff_hr_v  = np.where(is_active, (hr  - 15.0).clip(lower=25), hr)
-    eff_sbp_v = np.where(is_active, (sbp - 15).clip(lower=50), sbp)
-    # tachycardia + hypotension: only escalate when NEWS2 already flags concern (total >= 1)
-    geri_critical = (base_label == "Unhealthy") & (eff_hr_v > 90) & (eff_sbp_v < 110)
-    result = base_label.copy()
-    result[geri_critical] = "Critical"
-    return result
+    )
+    # tachycardia + hypotension: escalate when NEWS2 already flags Unhealthy (total >= 2)
+    geri_critical = (base_label == "Unhealthy") & (eff_hr > 90.0) & (eff_sbp < 110.0)
+    return pd.Series(np.where(geri_critical, "Critical", base_label), index=df.index)
 
 
 # min-max scale to [0, 1] using clinical bounds
@@ -261,7 +237,7 @@ def _normalize(value: float, vital: str) -> float:
     return float(np.clip((value - lo) / (hi - lo + 1e-8), 0.0, 1.0))
 
 
-def reading_to_vec(reading: dict) -> Optional[np.ndarray]:
+def reading_to_vec(reading: dict) -> np.ndarray:
     vec = []
     for v in VITALS:
         val = reading.get(v)
@@ -272,15 +248,26 @@ def reading_to_vec(reading: dict) -> Optional[np.ndarray]:
                 vec.append(_normalize(float(val), v))
             except (TypeError, ValueError):
                 vec.append(float("nan"))
-    act = reading.get("activity", 0)
-    if isinstance(act, str):
-        act = 3 if act.strip().lower() == "active" else 0
-    try:
-        act_norm = float(act) / 5.0
-    except (TypeError, ValueError):
-        act_norm = 0.0
-    vec.append(max(0.0, min(1.0, act_norm)))
+    vec.append(coerce_activity(reading.get("activity", 0)) / 5.0)
     return np.array(vec, dtype=np.float32)
+
+
+def readings_to_base_matrix(readings: List[dict]) -> np.ndarray:
+    n = len(readings)
+    X_np = np.full((n, DeviceRingBuffer.N_BASE_FEATURES), np.nan, dtype=np.float32)
+    for i, r in enumerate(readings):
+        for j, vital in enumerate(VITALS):
+            val = r.get(vital)
+            if val is not None:
+                try:
+                    fval = float(val)
+                    if not math.isnan(fval):
+                        lo, hi = VITAL_BOUNDS[vital]
+                        X_np[i, j] = max(0.0, min(1.0, (fval - lo) / (hi - lo + 1e-8)))
+                except (TypeError, ValueError):
+                    pass
+        X_np[i, N_VITALS] = coerce_activity(r.get("activity", 0)) / 5.0
+    return X_np
 
 
 def reading_to_tensor(reading: dict, device: torch.device = DEVICE) -> torch.Tensor:
@@ -475,29 +462,7 @@ class TabNetEngine:
         patient_reading_indices: Dict[str, List[int]],
         normalized_readings: List[dict],
     ) -> torch.Tensor:
-        n = len(normalized_readings)
-        N_BASE = DeviceRingBuffer.N_BASE_FEATURES
-
-        X_np = np.full((n, N_BASE), np.nan, dtype=np.float32)
-        for i, r in enumerate(normalized_readings):
-            for j, vital in enumerate(VITALS):
-                val = r.get(vital)
-                if val is not None:
-                    try:
-                        fval = float(val)
-                        if not math.isnan(fval):
-                            lo, hi = VITAL_BOUNDS[vital]
-                            X_np[i, j] = max(0.0, min(1.0, (fval - lo) / (hi - lo + 1e-8)))
-                    except (TypeError, ValueError):
-                        pass
-            act = r.get("activity", 0)
-            if isinstance(act, str):
-                act = 3 if act.strip().lower() == "active" else 0
-            try:
-                X_np[i, N_VITALS] = max(0.0, min(1.0, float(act) / 5.0))
-            except (TypeError, ValueError):
-                X_np[i, N_VITALS] = 0.0
-
+        X_np = readings_to_base_matrix(normalized_readings)
         return self.ring_buffer.impute_patients_batch(patient_reading_indices, X_np)
 
     # 7-day lookahead risk prediction
