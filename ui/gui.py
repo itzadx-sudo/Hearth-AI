@@ -1,5 +1,7 @@
 import argparse
+from collections import defaultdict, deque
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -27,20 +29,72 @@ from model.predictor import get_predictor as _get_predictor, RISK_CHECKPOINT_PAT
 from auth import db as auth_db
 import secrets
 
+logger = logging.getLogger(__name__)
+
 app = Flask(__name__, static_folder=os.path.join(BASE_DIR, "static"))
 app.json.sort_keys = False
 app.secret_key = os.environ.get('HEARTH_SESSION_KEY', secrets.token_hex(16))
+app.config.update(
+    MAX_CONTENT_LENGTH=1024 * 1024,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+)
 auth_db.init_db()
 auth_db.create_user('admin', 'adminpassword', 'admin')
 
 _PUBLIC_API_ENDPOINTS = {'api_auth_status', 'api_login', 'api_logout', 'api_signup'}
+_AUTH_RATE_WINDOW = 60.0
+_AUTH_RATE_LIMIT = 20
+_auth_hits: dict = defaultdict(deque)
+_auth_rate_lock = threading.Lock()
+
+
+def _check_rate_limit(bucket: str) -> bool:
+    now = _time.monotonic()
+    key = (bucket, request.remote_addr or "local")
+    with _auth_rate_lock:
+        q = _auth_hits[key]
+        while q and now - q[0] > _AUTH_RATE_WINDOW:
+            q.popleft()
+        if len(q) >= _AUTH_RATE_LIMIT:
+            return False
+        q.append(now)
+        return True
+
+
+def reset_rate_limits():
+    with _auth_rate_lock:
+        _auth_hits.clear()
+
 
 @app.before_request
-def _require_api_login():
+def _enforce_origin_and_login():
+    if request.method in {'POST', 'PUT', 'PATCH', 'DELETE'}:
+        origin = request.headers.get('Origin')
+        if origin and origin.rstrip('/') != request.host_url.rstrip('/'):
+            return jsonify({'error': 'Cross-origin request rejected'}), 403
     if not request.path.startswith('/api/') or request.endpoint in _PUBLIC_API_ENDPOINTS:
         return None
     if not session.get('username') or session.get('role') not in {'admin', 'guardian'}:
         return jsonify({'error': 'Login required'}), 401
+
+
+@app.after_request
+def _add_security_headers(response):
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('Referrer-Policy', 'same-origin')
+    response.headers.setdefault(
+        'Content-Security-Policy',
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "frame-ancestors 'none'",
+    )
+    return response
 
 
 # background thread refreshes predictions every 8s so the dashboard doesn't lag
@@ -194,6 +248,8 @@ def _scoped_alerts(sid, patient_ids, limit=200):
 
 @app.route("/api/signup", methods=["POST"])
 def api_signup():
+    if not _check_rate_limit("signup"):
+        return jsonify({"error": "Too many requests. Please wait a minute."}), 429
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Invalid JSON object"}), 400
@@ -213,18 +269,25 @@ def api_signup():
 
 @app.route("/api/login", methods=["POST"])
 def api_login():
-    data = request.json or {}
+    if not _check_rate_limit("login"):
+        return jsonify({"error": "Too many login attempts. Please wait a minute."}), 429
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON object"}), 400
     username = data.get('username')
     password = data.get('password')
+    if not isinstance(username, str) or not isinstance(password, str) or not (1 <= len(username) <= 64) or not (1 <= len(password) <= 128):
+        return jsonify({"error": "Invalid credentials"}), 401
     user = auth_db.verify_user(username, password)
     if user:
+        session.clear()
         session['username'] = user['username']
         session['role'] = user['role']
         session['display_name'] = user.get('display_name')
         return jsonify({"message": "Logged in", "user": user})
     return jsonify({"error": "Invalid credentials"}), 401
 
-@app.route("/api/logout", methods=["POST", "GET"])
+@app.route("/api/logout", methods=["POST"])
 def api_logout():
     session.clear()
     return jsonify({"message": "Logged out"})
@@ -243,10 +306,13 @@ def api_auth_status():
 
 @app.route("/api/update_name", methods=["POST"])
 def api_update_name():
-    data = request.json or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON object"}), 400
     new_name = data.get('display_name')
-    if not new_name or 'username' not in session:
-        return jsonify({"error": "Invalid request"}), 400
+    if not isinstance(new_name, str) or not (1 <= len(new_name.strip()) <= 64) or 'username' not in session:
+        return jsonify({"error": "Invalid display name"}), 400
+    new_name = new_name.strip()
     if auth_db.update_display_name(session['username'], new_name):
         session['display_name'] = new_name
         return jsonify({"message": "Name updated successfully"})
@@ -256,12 +322,16 @@ def api_update_name():
 def api_assign_patient():
     if session.get('role') != 'admin':
         return jsonify({"error": "Unauthorized"}), 403
-    data = request.json or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON object"}), 400
     g_user = data.get('guardian_username')
+    if not isinstance(g_user, str) or not (1 <= len(g_user) <= 64):
+        return jsonify({"error": "Invalid guardian username"}), 400
     pid = data.get('patient_id')
     try:
         pid = int(pid)
-    except:
+    except (TypeError, ValueError):
         return jsonify({"error": "Invalid patient ID"}), 400
     if auth_db.assign_patient(g_user, pid):
         return jsonify({"message": f"Patient {pid} assigned to {g_user}"})
@@ -426,7 +496,8 @@ def api_patient_search(patient_id):
         
         return jsonify({"found": True, "session_id": sid, "patient": patient})
     except Exception as exc:
-        return jsonify({"error": str(exc), "found": False}), 500
+        logger.exception("Failed to search live patient %s: %s", patient_id, exc)
+        return jsonify({"error": "Internal server error", "found": False}), 500
 
 
 @app.route("/api/system")
@@ -482,14 +553,16 @@ def run_gui(port: int = 8050, open_browser: bool = True):
     print(f"  URL  :  http://localhost:{port}")
     print(f"  Stop :  Ctrl+C")
     print(f"{'='*55}\n")
-    app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+    host = os.environ.get("HEARTH_DASHBOARD_HOST", "127.0.0.1")
+    app.run(host=host, port=port, debug=False, use_reloader=False)
 
 
 def run_gui_in_thread(port: int = 8050, open_browser: bool = True) -> threading.Thread:
     import time as _time
+    host = os.environ.get("HEARTH_DASHBOARD_HOST", "127.0.0.1")
 
     def _flask():
-        app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+        app.run(host=host, port=port, debug=False, use_reloader=False)
 
     t = threading.Thread(target=_flask, daemon=True)
     t.start()
