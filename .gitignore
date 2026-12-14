@@ -12,6 +12,7 @@ build/
 dist/
 
 # Local runtime files
+.agents/
 .DS_Store
 *.log
 *.db
