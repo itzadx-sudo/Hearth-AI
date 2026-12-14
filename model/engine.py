@@ -272,26 +272,34 @@ class TabNetEngine:
 
     def _load(self):
         try:
-            checkpoint = torch.load(self.checkpoint_path, map_location=DEVICE, weights_only=False)
-            self.model = TabNet(
-                input_dim  = checkpoint.get("input_dim",  N_FEATURES),
-                output_dim = checkpoint.get("output_dim", NUM_CLASSES),
-                n_d        = checkpoint.get("n_d", 32),
-                n_a        = checkpoint.get("n_a", 32),
-                n_steps    = checkpoint.get("n_steps", 5),
+            checkpoint = torch.load(self.checkpoint_path, map_location=DEVICE, weights_only=True)
+            input_dim = int(checkpoint.get("input_dim", N_FEATURES))
+            output_dim = int(checkpoint.get("output_dim", NUM_CLASSES))
+            if input_dim != N_FEATURES or output_dim != NUM_CLASSES:
+                raise ValueError(
+                    f"Incompatible Stage-1 checkpoint shape "
+                    f"(input_dim={input_dim}, output_dim={output_dim}; "
+                    f"expected {N_FEATURES}, {NUM_CLASSES})"
+                )
+            model = TabNet(
+                input_dim  = input_dim,
+                output_dim = output_dim,
+                n_d        = int(checkpoint.get("n_d", 32)),
+                n_a        = int(checkpoint.get("n_a", 32)),
+                n_steps    = int(checkpoint.get("n_steps", 5)),
             ).to(DEVICE)
-            self.model.load_state_dict(checkpoint["model_state_dict"])
-            self.model.eval()
-            self.is_ready = True
+            model.load_state_dict(checkpoint["model_state_dict"])
+            model.eval()
 
-            try:
-                with torch.no_grad():
-                    _dummy = torch.zeros(1, N_FEATURES, device=DEVICE)
-                    self.model(_dummy)
-            except Exception:
-                pass
+            with torch.no_grad():
+                _dummy = torch.zeros(1, N_FEATURES, device=DEVICE)
+                model(_dummy)
+
+            self.model = model
+            self.is_ready = True
         except Exception as e:
             print(f"[WARN] Failed to load model: {e}")
+            self.model = None
             self.is_ready = False
 
     def _save(self, config: dict = None):
@@ -799,8 +807,8 @@ class TabNetEngine:
                       f"Acc: {accuracy*100:.1f}% | Critical Recall: {critical_recall*100:.1f}%")
 
             if epoch == 0 or critical_recall > best_recall:
-                best_recall = max(best_recall, critical_recall)
-                self._save({"best_critical_recall": best_recall})
+                best_recall = float(max(best_recall, critical_recall))
+                self._save({"best_critical_recall": float(best_recall)})
 
             scheduler.step(critical_recall)
 

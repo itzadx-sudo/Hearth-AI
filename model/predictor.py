@@ -343,12 +343,31 @@ class PredictionEngine:
     def _load_risk_model(self, path: Optional[str] = None) -> bool:
         target = path or self.checkpoint_path
         try:
-            checkpoint = torch.load(target, map_location=DEVICE, weights_only=False)
+            checkpoint = torch.load(target, map_location=DEVICE, weights_only=True)
             input_dim  = int(checkpoint.get("input_dim", len(RISK_FEATURE_NAMES)))
             output_dim = int(checkpoint.get("output_dim", 2))
             n_d        = int(checkpoint.get("n_d", 32))
             n_a        = int(checkpoint.get("n_a", 32))
             n_steps    = int(checkpoint.get("n_steps", 4))
+            ckpt_features = list(checkpoint.get("feature_names", []))
+
+            mean_arr = np.asarray(
+                checkpoint.get("scaler_mean", [0.0] * input_dim), dtype=np.float32
+            )
+            std_arr = np.asarray(
+                checkpoint.get("scaler_std", [1.0] * input_dim), dtype=np.float32
+            )
+            if (
+                input_dim != len(RISK_FEATURE_NAMES)
+                or (ckpt_features and ckpt_features != RISK_FEATURE_NAMES)
+                or mean_arr.shape != (input_dim,)
+                or std_arr.shape != (input_dim,)
+            ):
+                raise ValueError(
+                    f"Incompatible Stage-2 risk checkpoint schema "
+                    f"(input_dim={input_dim}, expected {len(RISK_FEATURE_NAMES)})"
+                )
+            std_arr = np.where(std_arr < 1e-6, 1.0, std_arr).astype(np.float32)
 
             model = TabNet(
                 input_dim=input_dim,
@@ -362,29 +381,23 @@ class PredictionEngine:
             model.load_state_dict(checkpoint["model_state_dict"])
             model.eval()
 
-            mean_arr = np.asarray(
-                checkpoint.get("scaler_mean", [0.0] * input_dim), dtype=np.float32
-            )
-            std_arr = np.asarray(
-                checkpoint.get("scaler_std", [1.0] * input_dim), dtype=np.float32
-            )
-            std_arr = np.where(std_arr < 1e-6, 1.0, std_arr).astype(np.float32)
-
             with torch.no_grad():
                 _dummy = torch.zeros(1, input_dim, dtype=torch.float32, device=DEVICE)
                 model(_dummy, return_attention=True)
 
-            self.risk_model    = model
-            self.scaler_mean   = mean_arr
-            self.scaler_std    = std_arr
-            self.feature_names = list(checkpoint.get("feature_names", RISK_FEATURE_NAMES))
-            self.metrics       = dict(checkpoint.get("metrics", {}))
-            self._risk_ready   = True
+            with self._lock:
+                self.risk_model    = model
+                self.scaler_mean   = mean_arr
+                self.scaler_std    = std_arr
+                self.feature_names = ckpt_features or list(RISK_FEATURE_NAMES)
+                self.metrics       = dict(checkpoint.get("metrics", {}))
+                self._risk_ready   = True
             return True
         except Exception as e:
             print(f"[WARN] Failed to load Stage-2 risk model from {target}: {e}")
-            self.risk_model  = None
-            self._risk_ready = False
+            with self._lock:
+                self.risk_model  = None
+                self._risk_ready = False
             return False
 
     @property
@@ -763,7 +776,9 @@ class PredictionEngine:
 
         # Reload best checkpoint and compute full post-training evaluation
         self.checkpoint_path = save_path
-        self._load_risk_model(save_path)
+        if not self._load_risk_model(save_path) or self.risk_model is None:
+            print("[ERROR] Stage-2 checkpoint could not be loaded for evaluation.")
+            return None
 
         eval_probs_list: List[np.ndarray] = []
         eval_labels_list: List[np.ndarray] = []
