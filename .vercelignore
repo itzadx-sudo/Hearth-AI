@@ -1,0 +1,14 @@
+# The online demo is static: only the pages, static/ and demo-data/ are needed.
+*.py
+*.pth
+*.spec
+requirements.txt
+auth/
+data/
+docs/
+iot/
+model/
+scripts/
+server/
+tests/
+ui/
